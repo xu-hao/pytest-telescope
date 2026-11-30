@@ -1,10 +1,9 @@
 # Tracked repository profile managed by gardenia.
 gate = 'python scripts/check.py --functional-workers 4 --artifacts "$(mktemp -u "${TMPDIR:-/var/tmp}/telescope-gate.XXXXXX")"'
-cpu = 4
-memory_gb = 8
-tmpfs_gb = 4
-no_overflow = true
 routing = "agroute"
 agcoord = "auto"
-docs_exemption = true
 claude_symlink = true
+
+[params.gardenia]
+changelog = true
+docs_exemption = true
