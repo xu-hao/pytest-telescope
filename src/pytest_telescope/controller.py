@@ -706,6 +706,7 @@ def run(
     rootfs=None,
     rootfs_python=None,
 ):
+    import queue
     import threading
     from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
@@ -1920,23 +1921,51 @@ def run(
             else:
                 remote.upload(key, data)
 
-        active, cursor = set(), 0
-        executor = ThreadPoolExecutor(max_workers=concurrency)
+        queued = queue.SimpleQueue()
+        for item in fresh:
+            queued.put(item)
+        errors = queue.SimpleQueue()
+        done = threading.Event()
+        remaining = min(concurrency, len(fresh))
+        completion_lock = threading.Lock()
+
+        def worker():
+            nonlocal remaining
+            try:
+                while not remote.cancelled:
+                    try:
+                        item = queued.get_nowait()
+                    except queue.Empty:
+                        break
+                    upload(*item)
+            except BaseException as error:
+                remote.cancel()
+                errors.put(error)
+            finally:
+                with completion_lock:
+                    remaining -= 1
+                    if remaining == 0:
+                        done.set()
+
+        # Register every thread before start(): a worker can interrupt its caller
+        # before start() returns, after the OS thread is already running.
+        threads = [threading.Thread(target=worker) for _ in range(remaining)]
         try:
-            while cursor < len(fresh) or active:
-                while cursor < len(fresh) and len(active) < concurrency:
-                    active.add(executor.submit(upload, *fresh[cursor]))
-                    cursor += 1
-                completed, active = wait(active, timeout=0.1, return_when=FIRST_COMPLETED)
-                for future in completed:
-                    future.result()
+            for thread in threads:
+                thread.start()
+            while not done.wait(timeout=0.1):
+                pass
+            if not errors.empty():
+                raise errors.get_nowait()
         except (sandbox.InvocationInterrupted, KeyboardInterrupt):
             remote.cancel()
         finally:
-            executor.shutdown(wait=True, cancel_futures=True)
-        # submit() may have enqueued an upload before the interrupt reached the caller.
-        # Only the drained workers' outcomes tell us how many records are still missing.
-        remote.skip_unstarted_uploads(len(fresh))
+            with sandbox.ignore_termination_signals():
+                for thread in threads:
+                    if thread.ident is not None:
+                        thread.join()
+                # Only drained workers can establish which records were not started.
+                remote.skip_unstarted_uploads(len(fresh))
     return summary()
 
 

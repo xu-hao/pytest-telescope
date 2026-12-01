@@ -1,11 +1,13 @@
 # Changelog
 
-## 0.2.1
+## 0.2.2
 
 ### Fixes
 
-- Interrupts during write-behind uploads are handled promptly even when an upload is blocked.
-
+- Interrupts during write-behind uploads promptly stop new uploads, even when an upload
+  is blocked. Every started worker drains before the run reports its results, including
+  workers interrupted while starting. Further `SIGINT` and `SIGTERM` signals are ignored
+  during draining.
 - An interrupted result-store upload now reports each freshly published record exactly
   once, including records queued as the interrupt arrived.
 - **Accept harmless `uv venv` metadata keys in frozen native `pyvenv.cfg` validation.**
