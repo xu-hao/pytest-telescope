@@ -3,7 +3,6 @@
 No test here reaches a network: `gs://` URLs resolve to the `Objects` stand-in.
 """
 
-import concurrent.futures
 import json
 import os
 import re
@@ -308,7 +307,14 @@ def test_worker_sigint_wakes_upload_wait(machines, store, monkeypatch, capsys):
 
 def test_interrupted_uploads_keep_the_finished_run(machines, store, monkeypatch, capsys):
     root = machines("first")
+    original_start = threading.Thread.start
 
+    def delayed_start(thread):
+        original_start(thread)
+        # Deliver the worker's SIGINT before ThreadPoolExecutor can register it.
+        time.sleep(0.01)
+
+    monkeypatch.setattr(threading.Thread, "start", delayed_start)
     handled = threading.Event()
 
     def handle_sigint(signum, frame):
@@ -339,36 +345,66 @@ def test_interrupted_uploads_keep_the_finished_run(machines, store, monkeypatch,
     assert controller.run(root)["counts"]["reused"] == 3
 
 
-@pytest.mark.parametrize("enqueued", [False, True], ids=["before-enqueue", "after-enqueue"])
-def test_interrupt_during_upload_submission(machines, store, monkeypatch, enqueued):
-    # With one worker, the second submission follows the first successful create.
-    draining = threading.Event()
+@pytest.mark.parametrize("started", [False, True], ids=["before-start", "after-start"])
+def test_interrupt_during_upload_submission(machines, store, monkeypatch, started):
+    root = machines("first")
+    entered, draining = threading.Event(), threading.Event()
+    upload_threads = []
+    original_start, original_join = threading.Thread.start, threading.Thread.join
 
-    class InterruptingExecutor(concurrent.futures.ThreadPoolExecutor):
-        def submit(self, fn, /, *args, **kwargs):
-            if not store.count("create"):
-                return super().submit(fn, *args, **kwargs)
+    def blocked_upload():
+        entered.set()
+        assert draining.wait(timeout=10)
 
-            if enqueued:
-                draining.clear()
+    def interrupting_start(thread):
+        if len(local_records(root)) != 3:
+            return original_start(thread)
+        # Uploads only start after all three local records have been published.
+        upload_threads.append(thread)
+        if started:
+            original_start(thread)
+            assert entered.wait(timeout=10)
+        raise controller.sandbox.InvocationInterrupted("interrupted during thread start")
 
-                def upload_during_shutdown():
-                    assert draining.wait(timeout=10)
-                    return fn(*args, **kwargs)
-
-                super().submit(upload_during_shutdown)
-            raise controller.sandbox.InvocationInterrupted("interrupted during submit")
-
-        def shutdown(self, *args, **kwargs):
+    def join_during_drain(thread, *args, **kwargs):
+        if thread in upload_threads:
+            # Repeated termination signals must leave the in-flight upload intact.
+            for signum in (signal.SIGINT, signal.SIGTERM):
+                assert signal.getsignal(signum) == signal.SIG_IGN
+                os.kill(os.getpid(), signum)
             draining.set()
-            return super().shutdown(*args, **kwargs)
+        return original_join(thread, *args, **kwargs)
 
-    monkeypatch.setattr(concurrent.futures, "ThreadPoolExecutor", InterruptingExecutor)
-    report = controller.run(machines("first"), workers=1, result_store=URL)
+    store.before["create"] = blocked_upload
+    monkeypatch.setattr(threading.Thread, "start", interrupting_start)
+    monkeypatch.setattr(threading.Thread, "join", join_during_drain)
+    try:
+        report = controller.run(root, workers=3, result_store=URL)
+    finally:
+        draining.set()
+        for thread in upload_threads:
+            if thread.ident is not None:
+                original_join(thread)
+    created = int(started)
+    assert len(upload_threads) == 1, "no further worker starts after interruption"
+    assert all(not thread.is_alive() for thread in upload_threads)
     assert report["status"] == "passed" and report["counts"]["executed"] == 3
     assert report["result_store"]["reason"] == "cancelled"
-    assert report["result_store"]["uploads"] == NO_UPLOADS | dict(created=1, skipped=2)
-    assert store.count("create") == 1
+    assert report["result_store"]["uploads"] == NO_UPLOADS | dict(
+        created=created, skipped=3 - created
+    )
+    assert store.count("create") == created and len(store.objects) == created
+    assert len(local_records(root)) == 3
+
+
+def test_upload_worker_error_is_propagated(machines, store):
+    def broken_upload():
+        raise RuntimeError("unexpected upload failure")
+
+    store.before["create"] = broken_upload
+    with pytest.raises(RuntimeError, match="unexpected upload failure"):
+        controller.run(machines("first"), result_store=URL)
+    assert store.active == 0
 
 
 def test_create_if_absent_race_keeps_the_first_record(machines, store):

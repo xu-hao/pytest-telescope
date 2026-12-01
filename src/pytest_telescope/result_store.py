@@ -220,8 +220,13 @@ class RemoteStore:
             if self._reason is None:
                 self._reason = "cancelled"
 
+    @property
+    def cancelled(self):
+        with self._lock:
+            return self._reason == "cancelled"
+
     def skip_unstarted_uploads(self, total):
-        """Called after shutdown, when every started upload has recorded its outcome."""
+        """Called after draining, when every started upload has recorded its outcome."""
         with self._lock:
             self._uploads["skipped"] += total - sum(self._uploads.values())
 

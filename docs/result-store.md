@@ -184,8 +184,9 @@ starting new uploads, even while an upload is blocked. It does not interrupt the
 run, whose local records are already published. Uploads not yet started are counted as
 skipped, uploads in flight end after their current attempt, and
 the store is reported degraded with `reason: "cancelled"`. The run then reports its
-results with the status and exit code its tests earned. A second interrupt while the
-uploads in flight finish ends the invocation as interrupted.
+results with the status and exit code its tests earned. Every started upload worker is
+joined before the report is produced, including a worker whose startup was interrupted.
+Further `SIGINT` and `SIGTERM` signals are ignored while these workers drain.
 
 ## Accounting
 
