@@ -1931,11 +1931,12 @@ def run(
                 for future in completed:
                     future.result()
         except (sandbox.InvocationInterrupted, KeyboardInterrupt):
-            # An interrupt ends the uploads, not the finished run: the uploads not yet
-            # started are skipped, and those in flight end after their current attempt.
-            remote.cancel(len(fresh) - cursor)
+            remote.cancel()
         finally:
-            executor.shutdown(wait=True, cancel_futures=False)
+            executor.shutdown(wait=True, cancel_futures=True)
+        # submit() may have enqueued an upload before the interrupt reached the caller.
+        # Only the drained workers' outcomes tell us how many records are still missing.
+        remote.skip_unstarted_uploads(len(fresh))
     return summary()
 
 
