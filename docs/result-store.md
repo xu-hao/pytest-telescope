@@ -179,9 +179,10 @@ The report states the degraded store and counts what failed, so that a caller ca
 an infrastructure incident for the store while accepting the test results. A degraded
 store is reported, never hidden as an ordinary cache miss.
 
-Interrupting an invocation while it uploads (for example with Ctrl-C) ends the uploads,
-not the run. Its local records are already published by then. The uploads not yet
-started are counted as skipped, the ones in flight end after their current attempt, and
+Interrupting an invocation while it uploads (for example with Ctrl-C) promptly stops
+starting new uploads, even while an upload is blocked. It does not interrupt the finished
+run, whose local records are already published. Uploads not yet started are counted as
+skipped, uploads in flight end after their current attempt, and
 the store is reported degraded with `reason: "cancelled"`. The run then reports its
 results with the status and exit code its tests earned. A second interrupt while the
 uploads in flight finish ends the invocation as interrupted.

@@ -4,6 +4,8 @@
 
 ### Fixes
 
+- Interrupts during write-behind uploads are handled promptly even when an upload is blocked.
+
 - An interrupted result-store upload now reports each freshly published record exactly
   once, including records queued as the interrupt arrived.
 - **Accept harmless `uv venv` metadata keys in frozen native `pyvenv.cfg` validation.**

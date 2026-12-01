@@ -1927,7 +1927,7 @@ def run(
                 while cursor < len(fresh) and len(active) < concurrency:
                     active.add(executor.submit(upload, *fresh[cursor]))
                     cursor += 1
-                completed, active = wait(active, return_when=FIRST_COMPLETED)
+                completed, active = wait(active, timeout=0.1, return_when=FIRST_COMPLETED)
                 for future in completed:
                     future.result()
         except (sandbox.InvocationInterrupted, KeyboardInterrupt):

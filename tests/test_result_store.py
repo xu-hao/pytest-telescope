@@ -11,6 +11,7 @@ import shutil
 import signal
 import sys
 import threading
+import time
 
 import pytest
 
@@ -272,6 +273,37 @@ def test_local_records_changed_before_upload_are_not_uploaded(machines, store):
     assert report["result_store"]["state"] == "available"
     assert report["result_store"]["uploads"] == NO_UPLOADS | dict(created=1, skipped=2)
     assert store.count("create") == 1 and len(store.objects) == 1
+
+
+def test_worker_sigint_wakes_upload_wait(machines, store, monkeypatch, capsys):
+    root = machines("first")
+    handled = threading.Event()
+    observed = []
+
+    def handle_sigint(signum, frame):
+        handled.set()
+        raise KeyboardInterrupt
+
+    def interrupt():
+        # Give the main thread time to enter the upload wait, then signal this
+        # worker so the main thread's underlying semaphore is not interrupted.
+        time.sleep(0.1)
+        signal.pthread_kill(threading.get_ident(), signal.SIGINT)
+        observed.append(handled.wait(timeout=0.3))
+
+    store.before["create"] = interrupt
+    monkeypatch.chdir(root)
+    previous = signal.signal(signal.SIGINT, handle_sigint)
+    try:
+        assert controller.main(["run", "--result-store", URL]) == 0
+    finally:
+        signal.signal(signal.SIGINT, previous)
+    report = json.loads(capsys.readouterr().out)
+    assert observed == [True], "main thread did not handle SIGINT while upload was blocked"
+    assert report["status"] == "passed" and report["counts"]["executed"] == 3
+    assert report["result_store"]["reason"] == "cancelled"
+    assert report["result_store"]["uploads"] == NO_UPLOADS | dict(created=1, skipped=2)
+    assert len(store.objects) == 1
 
 
 def test_interrupted_uploads_keep_the_finished_run(machines, store, monkeypatch, capsys):
