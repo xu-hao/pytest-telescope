@@ -203,6 +203,9 @@ no such field. The [result reference](result-schema.md#remote-result-store) defi
 }
 ```
 
+Each freshly published record contributes exactly one outcome to `uploads`, even when
+an interrupt arrives during submission.
+
 `reused_groups` separates the reused groups whose record was already in the local cache
 from those fetched from the store in this run. The store's hit rate for the groups that
 the local cache could not serve is `hits / (hits + misses + invalid)`. A nonzero

@@ -3,6 +3,7 @@
 No test here reaches a network: `gs://` URLs resolve to the `Objects` stand-in.
 """
 
+import concurrent.futures
 import json
 import os
 import re
@@ -276,13 +277,26 @@ def test_local_records_changed_before_upload_are_not_uploaded(machines, store):
 def test_interrupted_uploads_keep_the_finished_run(machines, store, monkeypatch, capsys):
     root = machines("first")
 
+    handled = threading.Event()
+
+    def handle_sigint(signum, frame):
+        signal.signal(signum, signal.SIG_IGN)
+        handled.set()
+        raise KeyboardInterrupt
+
     def interrupt():
         store.before["create"] = None
         os.kill(os.getpid(), signal.SIGINT)
+        assert handled.wait(timeout=10)
+        assert signal.getsignal(signal.SIGINT) == signal.SIG_IGN
 
     store.before["create"] = interrupt
     monkeypatch.chdir(root)
-    assert controller.main(["run", "--result-store", URL]) == 0
+    previous = signal.signal(signal.SIGINT, handle_sigint)
+    try:
+        assert controller.main(["run", "--result-store", URL]) == 0
+    finally:
+        signal.signal(signal.SIGINT, previous)
     report = json.loads(capsys.readouterr().out)
     assert report["status"] == "passed" and report["counts"]["executed"] == 3
     assert report["result_store"]["state"] == "degraded"
@@ -291,6 +305,38 @@ def test_interrupted_uploads_keep_the_finished_run(machines, store, monkeypatch,
     assert report["result_store"]["uploads"] == NO_UPLOADS | dict(created=1, skipped=2)
     assert len(store.objects) == 1
     assert controller.run(root)["counts"]["reused"] == 3
+
+
+@pytest.mark.parametrize("enqueued", [False, True], ids=["before-enqueue", "after-enqueue"])
+def test_interrupt_during_upload_submission(machines, store, monkeypatch, enqueued):
+    # With one worker, the second submission follows the first successful create.
+    draining = threading.Event()
+
+    class InterruptingExecutor(concurrent.futures.ThreadPoolExecutor):
+        def submit(self, fn, /, *args, **kwargs):
+            if not store.count("create"):
+                return super().submit(fn, *args, **kwargs)
+
+            if enqueued:
+                draining.clear()
+
+                def upload_during_shutdown():
+                    assert draining.wait(timeout=10)
+                    return fn(*args, **kwargs)
+
+                super().submit(upload_during_shutdown)
+            raise controller.sandbox.InvocationInterrupted("interrupted during submit")
+
+        def shutdown(self, *args, **kwargs):
+            draining.set()
+            return super().shutdown(*args, **kwargs)
+
+    monkeypatch.setattr(concurrent.futures, "ThreadPoolExecutor", InterruptingExecutor)
+    report = controller.run(machines("first"), workers=1, result_store=URL)
+    assert report["status"] == "passed" and report["counts"]["executed"] == 3
+    assert report["result_store"]["reason"] == "cancelled"
+    assert report["result_store"]["uploads"] == NO_UPLOADS | dict(created=1, skipped=2)
+    assert store.count("create") == 1
 
 
 def test_create_if_absent_race_keeps_the_first_record(machines, store):

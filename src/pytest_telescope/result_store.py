@@ -215,12 +215,15 @@ class RemoteStore:
         with self._lock:
             self._uploads["skipped"] += 1
 
-    def cancel(self, remaining):
-        """The invocation was interrupted: `remaining` uploads will not start."""
+    def cancel(self):
         with self._lock:
-            self._uploads["skipped"] += remaining
             if self._reason is None:
                 self._reason = "cancelled"
+
+    def skip_unstarted_uploads(self, total):
+        """Called after shutdown, when every started upload has recorded its outcome."""
+        with self._lock:
+            self._uploads["skipped"] += total - sum(self._uploads.values())
 
     def report(self, *, local, remote):
         with self._lock:

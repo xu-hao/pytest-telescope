@@ -4,6 +4,8 @@
 
 ### Fixes
 
+- An interrupted result-store upload now reports each freshly published record exactly
+  once, including records queued as the interrupt arrived.
 - **Accept harmless `uv venv` metadata keys in frozen native `pyvenv.cfg` validation.**
   Closed native startup validation for frozen virtual environments now accepts the
   informational metadata keys written by `uv venv` (`implementation` matching `cpython`
