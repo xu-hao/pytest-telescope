@@ -64,18 +64,30 @@ def validate_kwargs(kwargs):
         "distributions",
         "tools",
         "env",
+        "telescoped",
     }:
         raise MarkerError("unsupported telescope marker fields")
     for name, value in kwargs.items():
         if name == "cache":
             if type(value) is not bool:
                 raise MarkerError("telescope cache must be a literal boolean")
+        elif name == "telescoped":
+            if type(value) is not bool:
+                raise MarkerError("telescope telescoped must be a literal boolean")
         elif (
             type(value) is not list
             or len(value) > 4096
             or any(type(item) is not str or not item or len(item) > 4096 for item in value)
         ):
             raise MarkerError("telescope paths and bundles require bounded literal string lists")
+    if kwargs.get("telescoped") is False and set(kwargs) & {
+        "inputs",
+        "bundles",
+        "distributions",
+        "env",
+        "tools",
+    }:
+        raise MarkerError("telescoped=False cannot be combined with scope declarations")
     return kwargs
 
 

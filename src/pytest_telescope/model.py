@@ -98,6 +98,12 @@ class Manifest:
     tools: dict = field(default_factory=dict)
     # Each Python import origin of the pool that has a source, mapped to its file's scan.
     scans: dict = field(default_factory=dict)
+    dep_graph: object = None
+
+    def item_scope_key(self, item):
+        if self.dep_graph is None:
+            return ()
+        return self.dep_graph.item_targets(item["file"], item["owners"])
 
     @cached_property
     def registry_by_id(self):
@@ -121,7 +127,12 @@ def scoping(row):
 
 def module_scoped(rows):
     """Only an unconditional module-level scope keeps a whole file off the host."""
-    return any(row["kind"] == "scope" and not row["owner"] and scoping(row) for row in rows)
+    has_module_scope = any(
+        row["kind"] == "scope" and not row["owner"] and scoping(row) for row in rows
+    )
+    if not has_module_scope:
+        return False
+    return not any(row["kwargs"].get("telescoped") is False for row in rows)
 
 
 def sequence(value, label):
@@ -608,7 +619,8 @@ REMOVED_SETTINGS = {
 }
 
 
-def load(root, *, cache_dir=None, suite_names=None, structural_files=None):
+def load(root, *, cache_dir=None, suite_names=None, structural_files=None, use_dep_cache=True):
+    from . import dep_graph as dep_graph_mod
     from . import tool_context
 
     root = Path(root).resolve()
@@ -647,6 +659,7 @@ def load(root, *, cache_dir=None, suite_names=None, structural_files=None):
             "execution",
             "tools",
             "max_visits",
+            "dependency_graph",
         },
     )
     max_visits = spec.get("max_visits", MAX_VISITS)
@@ -729,10 +742,13 @@ def load(root, *, cache_dir=None, suite_names=None, structural_files=None):
     distributions = load_distributions(root, spec.get("distributions", {}), expanded)
     pending_inputs = []
 
-    def declaration(item, label):
-        item = mapping(
-            item, label, {"inputs", "bundles", "absent", "cache", "distributions", "env", "tools"}
-        )
+    def declaration(item, label, *, allow_telescoped=False):
+        allowed = {"inputs", "bundles", "absent", "cache", "distributions", "env", "tools"}
+        if allow_telescoped:
+            allowed.add("telescoped")
+        item = mapping(item, label, allowed)
+        if allow_telescoped and "telescoped" in item and type(item["telescoped"]) is not bool:
+            raise DeclarationError("telescoped must be a boolean")
         # Expand after structural discovery establishes the potential tool bindings.
         # A function may inherit the tool owning one of its project directory links.
         inputs = sorted(set(sequence(item.get("inputs", []), label + " inputs")))
@@ -796,6 +812,14 @@ def load(root, *, cache_dir=None, suite_names=None, structural_files=None):
     for name in bundles:
         bundle(name)
     defaults = declaration(spec.get("defaults", {}), "defaults")
+    dep_graph_config = dep_graph_mod.parse_config(
+        root,
+        spec.get("dependency_graph"),
+        bundles=bundles,
+        distributions=distributions,
+        tool_definitions=tool_definitions,
+        suites=configured_suites,
+    )
     global_env = environment_names(spec.get("env", []))
     inventory = set()
     for suite in configured_suites:
@@ -858,7 +882,7 @@ def load(root, *, cache_dir=None, suite_names=None, structural_files=None):
         hashes[filename] = scan.sha256
         registry.extend(found)
         for row in found:
-            declarations[row["id"]] = declaration(row["kwargs"], row["id"])
+            declarations[row["id"]] = declaration(row["kwargs"], row["id"], allow_telescoped=True)
     rows_by_file = {}
     for row in registry:
         rows_by_file.setdefault(row["file"], []).append(row)
@@ -866,10 +890,18 @@ def load(root, *, cache_dir=None, suite_names=None, structural_files=None):
     potential_files = {
         filename for filename, rows in rows_by_file.items() if any(scoping(row) for row in rows)
     }
+    if dep_graph_config is not None:
+        potential_files.update(inventory)
     needed_tools = set(defaults.tools) if potential_files else set()
     for row in registry:
         if row["file"] in potential_files:
             needed_tools.update(declarations[row["id"]].tools)
+    if dep_graph_config is not None:
+        for (ov_file, _), ov in dep_graph_config.overrides.items():
+            if ov_file in potential_files:
+                needed_tools.update(ov.tools)
+                for bname in ov.bundles:
+                    needed_tools.update(resolved[bname].tools)
     tools = tool_context.load_selected(
         root, tool_definitions, needed_tools, rootfs_configured=configured_rootfs is not None
     )
@@ -883,6 +915,22 @@ def load(root, *, cache_dir=None, suite_names=None, structural_files=None):
         if len(effective) + len(unit.absent) > MAX_INPUT_PATHS:
             raise DeclarationError("effective declaration exceeds 100000 paths")
         unit.inputs = sorted(effective)
+    graph = (
+        dep_graph_mod.DependencyGraph(
+            root,
+            dep_graph_config,
+            cache_dir=None if cache_dir is None else Path(cache_dir).resolve(),
+            excluded=excluded,
+            budget=budget,
+            max_visits=max_visits,
+            expanded_fn=expanded,
+            bundles=resolved,
+            distributions=distributions,
+            use_cache=use_dep_cache,
+        )
+        if dep_graph_config is not None
+        else None
+    )
     for tool in tools.values():
         hashes[tool.registration["manifest"]] = hashlib.sha256(tool.raw).hexdigest()
 
@@ -904,6 +952,16 @@ def load(root, *, cache_dir=None, suite_names=None, structural_files=None):
                 scoped = scoped or scoping(ancestor)
         if scoped:
             tool_context.validate_environment(sorted(env), sorted(selected_tools))
+    if graph is not None:
+        for (ov_file, _), ov in graph.config.overrides.items():
+            if ov.telescoped is False:
+                continue
+            ov_tools = set(defaults.tools) | set(ov.tools)
+            ov_env = set(global_env) | set(defaults.env) | set(ov.env)
+            for bname in ov.bundles:
+                ov_tools.update(resolved[bname].tools)
+                ov_env.update(resolved[bname].env)
+            tool_context.validate_environment(sorted(ov_env), sorted(ov_tools))
 
     def support(files):
         """Every file a scoped case of these files could see, plus its expected absence."""
@@ -913,6 +971,14 @@ def load(root, *, cache_dir=None, suite_names=None, structural_files=None):
         env = set(global_env) | set(defaults.env)
         cache = defaults.cache
         for filename in files:
+            if graph is not None:
+                resolved_scope = graph.resolve_file_union(filename)
+                inputs.update(resolved_scope.inputs)
+                absent.update(resolved_scope.absent)
+                metadata.update(resolved_scope.distributions)
+                selected_tools.update(resolved_scope.tools)
+                env.update(resolved_scope.env)
+                cache = cache and resolved_scope.cache
             for row in rows_by_file.get(filename, []):
                 unit = declarations[row["id"]]
                 inputs.update(unit.inputs)
@@ -930,14 +996,25 @@ def load(root, *, cache_dir=None, suite_names=None, structural_files=None):
     pool_inputs, pool_absent = set(), set()
     pool_tools = set()
     for suite in configured_suites:
-        wholly = [name for name in suite.inventory if module_scoped(rows_by_file.get(name, []))]
+        if graph is not None:
+            policies = {
+                name: graph.file_telescoped_policy(name, rows_by_file.get(name, []))
+                for name in suite.inventory
+            }
+            wholly = [name for name in suite.inventory if policies[name] == "scoped"]
+            ordinary_files[suite.name] = [
+                name for name in suite.inventory if policies[name] != "scoped"
+            ]
+            with_scope = [name for name in suite.inventory if policies[name] in ("scoped", "mixed")]
+        else:
+            wholly = [name for name in suite.inventory if module_scoped(rows_by_file.get(name, []))]
+            ordinary_files[suite.name] = [name for name in suite.inventory if name not in wholly]
+            with_scope = [
+                name
+                for name in suite.inventory
+                if any(scoping(row) for row in rows_by_file.get(name, []))
+            ]
         scoped_files[suite.name] = wholly
-        ordinary_files[suite.name] = [name for name in suite.inventory if name not in wholly]
-        with_scope = [
-            name
-            for name in suite.inventory
-            if any(scoping(row) for row in rows_by_file.get(name, []))
-        ]
         if with_scope:
             inputs, absent, _, _, selected_tools, _ = support(with_scope)
             pool_inputs.update(inputs)
@@ -997,6 +1074,7 @@ def load(root, *, cache_dir=None, suite_names=None, structural_files=None):
         pool,
         tools,
         scans,
+        dep_graph=graph,
     )
 
 
@@ -1031,13 +1109,26 @@ def validate_scope(root, unit):
 
 
 def scoped_item(manifest, item):
-    """A collected case is scoped when any inherited literal origin declares a scope."""
+    """A collected case is scoped when its dependency-graph policy or literal origin scopes it."""
     from .result import ownership_matches
 
     registry = manifest.registry_by_id
     if not ownership_matches(item, manifest.ownership_index):
         raise InfrastructureError("collected marker ownership disagrees with static declarations")
-    return any(scoping(registry[origin]) for origin in item["origins"])
+    if manifest.dep_graph is not None:
+        return manifest.dep_graph.item_is_scoped(item, registry)
+    rows = [registry[origin] for origin in item["origins"]]
+    explicit = [row for row in rows if "telescoped" in row["kwargs"]]
+    if explicit:
+        max_depth = max(len(row["owner"]) for row in explicit)
+        deepest = [
+            row["kwargs"]["telescoped"] for row in explicit if len(row["owner"]) == max_depth
+        ]
+        if len(set(deepest)) > 1:
+            raise DeclarationError("conflicting telescoped values on the same test owner")
+        if deepest[0] is False:
+            return False
+    return any(scoping(row) for row in rows)
 
 
 def case_unit(manifest, item, suite):
@@ -1052,6 +1143,14 @@ def case_unit(manifest, item, suite):
     env = set(manifest.env) | set(manifest.defaults.env)
     cache = manifest.defaults.cache
     selected_tools = set(manifest.defaults.tools)
+    if manifest.dep_graph is not None:
+        resolved_scope, _ = manifest.dep_graph.resolve_item(item["file"], item["owners"])
+        inputs.update(resolved_scope.inputs)
+        absent.update(resolved_scope.absent)
+        metadata.update(resolved_scope.distributions)
+        selected_tools.update(resolved_scope.tools)
+        env.update(resolved_scope.env)
+        cache = cache and resolved_scope.cache
     for origin in origins:
         declaration = manifest.declarations[origin]
         inputs.update(declaration.inputs)

@@ -7,8 +7,10 @@ from .sandbox import BACKEND, POLICY
 PlanError = DeclarationError
 
 
-def make_plan(root, *, suites=None, structural_files=None):
-    manifest = load(root, suite_names=suites, structural_files=structural_files)
+def make_plan(root, *, suites=None, structural_files=None, cache_dir=None):
+    manifest = load(
+        root, cache_dir=cache_dir, suite_names=suites, structural_files=structural_files
+    )
     mode = execution_mode(manifest.execution)
     result = {
         "mode": "plan-only",
@@ -42,6 +44,23 @@ def make_plan(root, *, suites=None, structural_files=None):
         "distributions": sorted(manifest.distributions),
         "tools": {name: tool.registration for name, tool in sorted(manifest.tools.items())},
         "inputs": [] if manifest.pool is None else manifest.pool.inputs,
+        **(
+            {
+                "dependency_graph": {
+                    "enabled": True,
+                    "default_scoped": manifest.dep_graph.config.default_scoped,
+                    "python_roots": list(manifest.dep_graph.config.python_roots),
+                    "include_conftest": manifest.dep_graph.config.include_conftest,
+                    "cache": manifest.dep_graph.config.cache,
+                    "files": {
+                        filename: list(manifest.dep_graph.resolve_file_union(filename).inputs)
+                        for filename in manifest.inventory
+                    },
+                }
+            }
+            if manifest.dep_graph is not None
+            else {}
+        ),
         "declarations": [
             {
                 "file": row["file"],

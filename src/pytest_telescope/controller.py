@@ -735,7 +735,13 @@ def run(
     state = (
         Path(cache_dir).resolve() if cache_dir else Path(root).resolve() / ".pytest-telescope/cache"
     )
-    manifest = load(root, cache_dir=state, suite_names=suites, structural_files=structural_files)
+    manifest = load(
+        root,
+        cache_dir=state,
+        suite_names=suites,
+        structural_files=structural_files,
+        use_dep_cache=not no_cache,
+    )
     effective_rootfs, effective_rootfs_python = rootfs_settings(
         manifest.execution, rootfs, rootfs_python, root=manifest.root
     )
@@ -775,6 +781,8 @@ def run(
     declared_environment = set(manifest.env) | set(manifest.defaults.env)
     for declaration in manifest.declarations.values():
         declared_environment.update(declaration.env)
+    if manifest.dep_graph is not None:
+        declared_environment.update(manifest.dep_graph.all_declared_env())
     environment = {name: os.environ.get(name) for name in sorted(declared_environment)}
 
     def unit_environment(unit):
@@ -1358,7 +1366,12 @@ def run(
                             )
                         )
                         continue
-                    signature = (suite.name, item["file"], tuple(item["origins"]))
+                    signature = (
+                        suite.name,
+                        item["file"],
+                        tuple(item["origins"]),
+                        manifest.item_scope_key(item),
+                    )
                     file_key = (suite.name, item["file"])
                     if file_key not in file_markers:
                         file_markers[file_key] = {
@@ -2036,6 +2049,14 @@ def main(argv=None):
     parser = Parser(prog="pytest-telescope")
     subparsers = parser.add_subparsers(dest="command", required=True)
     subparsers.add_parser("plan", help="preview routes and literal declarations without collecting")
+    deps_parser = subparsers.add_parser(
+        "deps",
+        help="inspect statically discovered definition dependencies and provenance",
+    )
+    deps_parser.add_argument("--cache-dir", type=Path)
+    deps_parser.add_argument("--no-cache", action="store_true")
+    deps_parser.add_argument("--suite", action="append", dest="suites")
+    deps_parser.add_argument("targets", nargs="*")
     execution = subparsers.add_parser(
         "run", help="run ordinary cases and execute or reuse each scoped case"
     )
@@ -2062,6 +2083,32 @@ def main(argv=None):
             from .plan import make_plan
 
             result = make_plan(Path.cwd())
+        elif options.command == "deps":
+            root_path = Path.cwd().resolve()
+            state = (
+                options.cache_dir.resolve()
+                if options.cache_dir
+                else root_path / ".pytest-telescope/cache"
+            )
+            manifest = load(
+                root_path,
+                cache_dir=state,
+                suite_names=options.suites,
+                use_dep_cache=not options.no_cache,
+            )
+            if manifest.dep_graph is None:
+                raise DeclarationError(
+                    "dependency_graph is not enabled in [tool.pytest_telescope.dependency_graph]"
+                )
+            selected_targets = options.targets or manifest.inventory
+            explained = [manifest.dep_graph.explain(target) for target in selected_targets]
+            result = {
+                "mode": "deps",
+                "python_roots": list(manifest.dep_graph.config.python_roots),
+                "cache_hits": manifest.dep_graph.cache_hits,
+                "cache_misses": manifest.dep_graph.cache_misses,
+                "targets": explained,
+            }
         else:
             arguments = (
                 options.arguments[1:] if options.arguments[:1] == ["--"] else options.arguments
