@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- **Eliminate `O(N^2)` sandboxed collection and redundant per-item frozen registry verification.**
+  Sandboxed collection now passes minimal ancestor directories to pytest instead of every
+  declared test file path, while the worker enforces exact declared file membership via
+  `pytest_ignore_collect` and per-item scope checks, avoiding `O(N^2)` directory rescans
+  on large suites. Scoped planning also reuses `FrozenRegistry.for_view()` and environment
+  values per unique scope/view instead of recomputing them for every collected case, and
+  pre-groups collected inventory entries by file in `O(N)`.
+
 ## 0.2.2
 
 ### Fixes

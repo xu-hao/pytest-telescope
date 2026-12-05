@@ -2008,8 +2008,30 @@ def execute(
         if request["mode"] == "batch"
         else {"mode", "registry", "case_id", "expected_digest", "context_id"}
     )
-    if set(request) != required or type(request["registry"]) is not list:
+    optional = {"collection_files"} if request["mode"] == "collection" else set()
+    if not required <= set(request) <= required | optional or type(request["registry"]) is not list:
         raise InfrastructureError("worker request fields do not match its protocol")
+    if "collection_files" in request:
+        collection_files = request["collection_files"]
+        if (
+            type(collection_files) is not list
+            or not collection_files
+            or len(collection_files) > 100_000
+            or any(
+                type(name) is not str
+                or not name
+                or len(name.encode("utf-8", errors="surrogatepass")) > 4096
+                or name.startswith("/")
+                or name.endswith("/")
+                or "\\" in name
+                or any(ord(char) < 32 for char in name)
+                or len(name.split("/")) > 64
+                or any(part in ("", ".", "..") for part in name.split("/"))
+                for name in collection_files
+            )
+            or len(set(collection_files)) != len(collection_files)
+        ):
+            raise InfrastructureError("worker collection file scope does not match its protocol")
     if (
         type(request["context_id"]) is not str
         or not re.fullmatch(r"[0-9a-f]{64}", request["context_id"])
