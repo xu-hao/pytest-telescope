@@ -1212,6 +1212,33 @@ def main(request=None, *, ordinary=False):
             }
         )
 
+    allowed_files = None
+    allowed_dirs = None
+    if mode == "collection" and "collection_files" in request:
+        raw_files = request["collection_files"]
+        if (
+            type(raw_files) is not list
+            or not raw_files
+            or len(raw_files) > 100_000
+            or any(
+                type(name) is not str
+                or not name
+                or name.startswith("/")
+                or "\\" in name
+                or "\x00" in name
+                or ".." in name.split("/")
+                for name in raw_files
+            )
+        ):
+            print("TELESCOPE_EVIDENCE_ERROR invalid collection file scope", flush=True)
+            return 3
+        allowed_files = set(raw_files)
+        allowed_dirs = set()
+        for name in allowed_files:
+            parts = name.split("/")[:-1]
+            for depth in range(1, len(parts) + 1):
+                allowed_dirs.add("/".join(parts[:depth]))
+
     class Observer:
         def __init__(self):
             self.captured = {}
@@ -1247,6 +1274,20 @@ def main(request=None, *, ordinary=False):
             config.addinivalue_line(
                 "markers", "telescope: literal per-case input and reuse declarations"
             )
+
+        @pytest.hookimpl(tryfirst=True)
+        def pytest_ignore_collect(self, collection_path, config):
+            if allowed_files is None:
+                return None
+            if collection_path == PROJECT_ROOT:
+                return False
+            try:
+                filename = project_file(collection_path)
+            except (ValueError, OSError):
+                return True
+            if collection_path.is_dir():
+                return filename not in allowed_dirs
+            return filename not in allowed_files
 
         @pytest.hookimpl(hookwrapper=True, tryfirst=True)
         def pytest_generate_tests(self, metafunc):
@@ -1368,6 +1409,8 @@ def main(request=None, *, ordinary=False):
                 filename = project_file(item.path)
             except (ValueError, OSError):
                 invalid("collected item escaped the project namespace")
+            if allowed_files is not None and filename not in allowed_files:
+                invalid("collected item is outside declared collection scope")
             nodeid = item.nodeid
             if (
                 type(nodeid) is not str
