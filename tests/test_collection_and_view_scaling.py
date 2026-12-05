@@ -425,6 +425,7 @@ def test_collection_files_protocol_rejects_noncanonical_paths(tmp_path):
         ["/abs/test_a.py"],
         ["tests/test_a.py", "tests/test_a.py"],
         ["tests/test_\x01a.py"],
+        [{}],
         "tests/test_a.py",
     ]
     with sandbox.invocation(tmp_path) as inv_dir:

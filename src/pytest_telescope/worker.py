@@ -1220,7 +1220,6 @@ def main(request=None, *, ordinary=False):
             type(raw_files) is not list
             or not raw_files
             or len(raw_files) > 100_000
-            or len(set(raw_files)) != len(raw_files)
             or any(
                 type(name) is not str
                 or not name
@@ -1233,6 +1232,7 @@ def main(request=None, *, ordinary=False):
                 or any(part in ("", ".", "..") for part in name.split("/"))
                 for name in raw_files
             )
+            or len(set(raw_files)) != len(raw_files)
         ):
             print("TELESCOPE_EVIDENCE_ERROR invalid collection file scope", flush=True)
             return 3

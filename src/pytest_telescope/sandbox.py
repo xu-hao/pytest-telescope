@@ -2017,7 +2017,6 @@ def execute(
             type(collection_files) is not list
             or not collection_files
             or len(collection_files) > 100_000
-            or len(set(collection_files)) != len(collection_files)
             or any(
                 type(name) is not str
                 or not name
@@ -2030,6 +2029,7 @@ def execute(
                 or any(part in ("", ".", "..") for part in name.split("/"))
                 for name in collection_files
             )
+            or len(set(collection_files)) != len(collection_files)
         ):
             raise InfrastructureError("worker collection file scope does not match its protocol")
     if (
