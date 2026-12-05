@@ -5,6 +5,7 @@ import contextlib
 import hashlib
 import heapq
 import math
+import posixpath
 import re
 import shutil
 import stat
@@ -593,8 +594,100 @@ def _session_arguments(suite, options, files):
     ]
 
 
-def _file_digest(inventory, filename):
-    """Containing-file inventory that every scoped execution must collect again."""
+def _ancestor_dirs(path):
+    """All ancestor directories of a canonical project-relative path, from '.' downward."""
+    parent = posixpath.dirname(path)
+    if not parent:
+        return ["."]
+    parts = parent.split("/")
+    return [".", *("/".join(parts[:depth]) for depth in range(1, len(parts) + 1))]
+
+
+def _initial_conftest_dirs(targets, conftest_dirs, files_set):
+    """Exact conftest.py directories pytest._set_initial_conftests loads for `targets`."""
+    loaded = set()
+    for target in targets:
+        for ancestor in _ancestor_dirs(target):
+            if ancestor in conftest_dirs:
+                loaded.add(ancestor)
+        if target not in files_set:
+            # Directory anchor: pytest loads target/conftest.py and target/test*/conftest.py.
+            if target in conftest_dirs:
+                loaded.add(target)
+            for candidate in conftest_dirs:
+                parent = posixpath.dirname(candidate) or "."
+                if parent == target and posixpath.basename(candidate).startswith("test"):
+                    loaded.add(candidate)
+    return loaded
+
+
+def _collection_targets(files, view_inputs=()):
+    """Minimal directory/file targets so pytest walks each directory once instead of O(N^2).
+
+    Preserves the exact set of initial `conftest.py` directories that pytest's
+    `_set_initial_conftests` loads compared to passing every file explicitly:
+    - Never uses a directory target whose immediate `test*` subdirectory holds an
+      unexpected `conftest.py` in `view_inputs`.
+    - Never collapses a subdirectory whose nested `conftest.py` would stop being
+      loaded as an initial conftest.
+    """
+    if len(files) <= 1:
+        return list(files)
+    files_set = set(files)
+    conftest_dirs = {
+        posixpath.dirname(name) or "."
+        for name in view_inputs
+        if posixpath.basename(name) == "conftest.py"
+    }
+    expected_conftests = _initial_conftest_dirs(files, conftest_dirs, files_set)
+
+    def resolve(directory, members):
+        if len(members) <= 1:
+            return list(members)
+        loaded_here = _initial_conftest_dirs([directory], conftest_dirs, files_set)
+        extra = loaded_here - expected_conftests
+        # Any expected conftest strictly below `directory` not loaded by `directory` alone.
+        prefix = "" if directory == "." else directory + "/"
+        missing_nested = {
+            c
+            for c in expected_conftests - loaded_here
+            if (c != "." if directory == "." else c.startswith(prefix))
+        }
+        if not extra and not missing_nested:
+            return [directory]
+        # Keep direct files explicit and recurse on immediate child subdirectories.
+        out = []
+        by_child = {}
+        for name in members:
+            rel = name if directory == "." else name[len(prefix) :]
+            if "/" not in rel:
+                out.append(name)
+            else:
+                child_seg = rel.split("/", 1)[0]
+                child_dir = child_seg if directory == "." else f"{directory}/{child_seg}"
+                by_child.setdefault(child_dir, []).append(name)
+        for child_dir, child_members in sorted(by_child.items()):
+            out.extend(resolve(child_dir, child_members))
+        return out
+
+    parents = {posixpath.dirname(name) or "." for name in files}
+    if "." in parents:
+        return sorted(resolve(".", files))
+    ordered = sorted(parents, key=lambda path: (path.count("/"), path))
+    minimal = []
+    for candidate in ordered:
+        if any(candidate.startswith(root + "/") for root in minimal):
+            continue
+        minimal.append(candidate)
+    targets = []
+    for directory in minimal:
+        prefix = directory + "/"
+        covered = [name for name in files if name.startswith(prefix)]
+        targets.extend(resolve(directory, covered))
+    return sorted(targets)
+
+
+def _entries_digest(entries):
     return fingerprint(
         sorted(
             (
@@ -602,12 +695,16 @@ def _file_digest(inventory, filename):
                     key: entry[key]
                     for key in ("case_id", "origins", "markers", "owners", "parameters")
                 }
-                for entry in inventory
-                if entry["file"] == filename
+                for entry in entries
             ),
             key=lambda entry: entry["case_id"],
         )
     )
+
+
+def _file_digest(inventory, filename):
+    """Containing-file inventory that every scoped execution must collect again."""
+    return _entries_digest(entry for entry in inventory if entry["file"] == filename)
 
 
 def _ordinary_group(suite, files, result, effective, attempt_seconds):
@@ -1276,7 +1373,13 @@ def run(
                                 collected = sandbox.execute(
                                     box,
                                     frozen,
-                                    _session_arguments(suite, options, collection_unit.tests),
+                                    _session_arguments(
+                                        suite,
+                                        options,
+                                        _collection_targets(
+                                            collection_unit.tests, collection_unit.inputs
+                                        ),
+                                    ),
                                     collection_environment,
                                     timeout,
                                     root=manifest.root,
@@ -1298,6 +1401,7 @@ def run(
                                         "registry": registry,
                                         "selectors": selectors,
                                         "context_id": inventory_key,
+                                        "collection_files": list(collection_unit.tests),
                                     },
                                 )
                             break
@@ -1352,7 +1456,18 @@ def run(
                     raise DeclarationError("selector does not identify a collected case")
 
                 jobs, scopes, digests, file_markers = [], {}, {}, {}
+                inventory_by_file, view_registries = {}, {}
                 progress["scoped_rows"] = True
+
+                def file_entries(inventory, filename):
+                    grouped = inventory_by_file.get(id(inventory))
+                    if grouped is None:
+                        grouped = {}
+                        for entry in inventory:
+                            grouped.setdefault(entry["file"], []).append(entry)
+                        inventory_by_file[id(inventory)] = grouped
+                    return grouped.get(filename, ())
+
                 for suite, item, inventory in scoped:
                     index = len(results)
                     if not item["selected"]:
@@ -1376,8 +1491,7 @@ def run(
                     if file_key not in file_markers:
                         file_markers[file_key] = {
                             name
-                            for entry in inventory
-                            if entry["file"] == item["file"]
+                            for entry in file_entries(inventory, item["file"])
                             for name in entry["markers"]
                         }
                     if signature not in scopes:
@@ -1388,6 +1502,12 @@ def run(
                             frozen_scope_hashes[inputs] = fingerprint(
                                 [record_map[name] for name in unit.inputs]
                             )
+                        view_key = (inputs, tuple(unit.absent), tuple(unit.tools))
+                        unit_registry = view_registries.get(view_key)
+                        if unit_registry is None:
+                            unit_registry = frozen_registry.for_view(unit)
+                            view_registries[view_key] = unit_registry
+                        unit_env = unit_environment(unit)
                         scopes[signature] = (
                             unit,
                             fingerprint(
@@ -1405,16 +1525,18 @@ def run(
                                     "absent": unit.absent,
                                     "metadata": metadata_identity(unit.distributions),
                                     "cache": unit.cache,
-                                    "registry": frozen_registry.for_view(unit),
+                                    "registry": unit_registry,
                                     **({"tools": tool_view.identity} if unit.tools else {}),
-                                    "environment": fingerprint(unit_environment(unit)),
+                                    "environment": fingerprint(unit_env),
                                 }
                             ),
+                            unit_registry,
+                            unit_env,
                         )
-                    unit, scope_key = scopes[signature]
-                    if (suite.name, item["file"]) not in digests:
-                        digests[suite.name, item["file"]] = _file_digest(inventory, item["file"])
-                    digest = digests[suite.name, item["file"]]
+                    unit, scope_key, unit_registry, unit_env = scopes[signature]
+                    if file_key not in digests:
+                        digests[file_key] = _entries_digest(file_entries(inventory, item["file"]))
+                    digest = digests[file_key]
                     effective, options, _, _ = invocations[suite.name]
                     results.append(
                         _row(
@@ -1430,10 +1552,10 @@ def run(
                             index=index,
                             item=item,
                             unit=unit,
-                            environment=unit_environment(unit),
+                            environment=unit_env,
                             suite=suite,
                             options=options,
-                            registry=frozen_registry.for_view(unit),
+                            registry=unit_registry,
                             digest=digest,
                             scope=scope_key,
                             marker_names=file_markers[file_key],
