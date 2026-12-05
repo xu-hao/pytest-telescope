@@ -221,7 +221,7 @@ def test_view_registry_deduplication_across_scopes_sharing_inputs(tmp_path, monk
     assert len(calls) == 4, f"expected 4 for_view calls, got {len(calls)}"
 
 
-def test_collection_targets_and_protocol_validation(tmp_path):
+def test_collection_targets_edge_cases():
     assert controller._collection_targets([]) == []
     assert controller._collection_targets(["tests/test_a.py"]) == ["tests/test_a.py"]
     assert controller._collection_targets(["test_a.py", "test_b.py"]) == ["."]
@@ -232,6 +232,16 @@ def test_collection_targets_and_protocol_validation(tmp_path):
         "a/test_1.py",
         "b",
     ]
+    # Directory with an excluded test*/conftest.py must not become a directory target.
+    assert controller._collection_targets(
+        ["tests/test_a.py", "tests/test_b.py"],
+        view_inputs=["tests/test_a.py", "tests/test_b.py", "tests/test_fixtures/conftest.py"],
+    ) == ["tests/test_a.py", "tests/test_b.py"]
+    # Nested non-test* subdir conftest prevents collapsing into parent `tests`.
+    assert controller._collection_targets(
+        ["tests/test_a.py", "tests/test_b.py", "tests/sub/test_1.py", "tests/sub/test_2.py"],
+        view_inputs=["tests/sub/conftest.py"],
+    ) == ["tests/sub", "tests/test_a.py", "tests/test_b.py"]
 
 
 def test_directory_collection_preserves_module_level_collection_skip(tmp_path):
@@ -264,3 +274,206 @@ def test_directory_collection_preserves_module_level_collection_skip(tmp_path):
     assert result["counts"]["executed"] == 1
     skip_files = [row["file"] for row in result["collection"]["skips"]]
     assert skip_files == ["tests/test_skip_mod.py"]
+
+
+def test_directory_target_avoids_importing_excluded_test_subdir_conftest(tmp_path):
+    """Blocking 1a: an excluded test*/conftest.py in the frozen view must never be imported."""
+    root = tmp_path / "proj"
+    root.mkdir()
+    _write_project(
+        root,
+        {
+            "tests/test_fixtures/conftest.py": (
+                'raise RuntimeError("excluded test_fixtures/conftest.py must not be imported")\n'
+            ),
+            "tests/test_fixtures/data.txt": "hello\n",
+            "tests/test_a.py": (
+                "import pytest\n"
+                'pytestmark = pytest.mark.telescope(inputs=["tests/test_fixtures"])\n'
+                "def test_a(): assert True\n"
+            ),
+            "tests/test_b.py": (
+                "import pytest\n"
+                "pytestmark = pytest.mark.telescope(inputs=[])\n"
+                "def test_b(): assert True\n"
+            ),
+        },
+    )
+
+    result = controller.run(
+        root,
+        structural_files={"default": ["tests/test_a.py", "tests/test_b.py"]},
+        execution_mode="batch",
+        cache_dir=tmp_path / "cache",
+    )
+
+    assert result["status"] == "passed"
+    assert result["counts"]["executed"] == 2
+
+
+def test_nested_subdir_conftest_still_runs_initial_conftest_hooks(tmp_path):
+    """Blocking 1b: nested non-test* subdir conftest must still load as an initial conftest."""
+    root = tmp_path / "proj"
+    root.mkdir()
+    _write_project(
+        root,
+        {
+            "tests/sub/conftest.py": (
+                "def pytest_addoption(parser):\n"
+                '    parser.addini("custom_nested_flag", "nested ini option", default="ok")\n'
+            ),
+            "tests/sub/test_one.py": (
+                "import pytest\n"
+                'pytestmark = pytest.mark.telescope(inputs=["tests/sub/conftest.py"])\n'
+                "def test_one(pytestconfig):\n"
+                '    assert pytestconfig.getini("custom_nested_flag") == "ok"\n'
+            ),
+            "tests/sub/test_two.py": (
+                "import pytest\n"
+                'pytestmark = pytest.mark.telescope(inputs=["tests/sub/conftest.py"])\n'
+                "def test_two(pytestconfig):\n"
+                '    assert pytestconfig.getini("custom_nested_flag") == "ok"\n'
+            ),
+            "tests/test_top_a.py": (
+                "import pytest\n"
+                "pytestmark = pytest.mark.telescope(inputs=[])\n"
+                "def test_top_a(): assert True\n"
+            ),
+            "tests/test_top_b.py": (
+                "import pytest\n"
+                "pytestmark = pytest.mark.telescope(inputs=[])\n"
+                "def test_top_b(): assert True\n"
+            ),
+        },
+    )
+
+    result = controller.run(
+        root,
+        execution_mode="batch",
+        cache_dir=tmp_path / "cache",
+    )
+
+    assert result["status"] == "passed"
+    assert result["counts"]["executed"] == 4
+
+
+def test_conftest_tryfirst_ignore_collect_cannot_drop_or_sneak_files(tmp_path):
+    """Blocking 2a & 2b: conftest tryfirst pytest_ignore_collect cannot omit declared or add undeclared files."""
+    root = tmp_path / "proj"
+    root.mkdir()
+    _write_project(
+        root,
+        {
+            "tests/conftest.py": (
+                "import pytest\n"
+                "@pytest.hookimpl(tryfirst=True)\n"
+                "def pytest_ignore_collect(collection_path, config):\n"
+                '    if collection_path.name == "test_b.py":\n'
+                "        return True\n"
+                '    if collection_path.name == "test_sneaky.py":\n'
+                "        return False\n"
+                "    return None\n"
+            ),
+            "tests/test_sneaky.py": (
+                "SNEAKY = 1\n"
+                "def test_should_never_run():\n"
+                '    raise AssertionError("sneaky undeclared sibling ran")\n'
+            ),
+            "tests/test_a.py": (
+                "import pytest\n"
+                'pytestmark = pytest.mark.telescope(inputs=["tests/conftest.py", "tests/test_sneaky.py"])\n'
+                "def test_a(): assert True\n"
+            ),
+            "tests/test_b.py": (
+                "import pytest\n"
+                'pytestmark = pytest.mark.telescope(inputs=["tests/conftest.py"])\n'
+                "def test_b(): assert True\n"
+            ),
+        },
+    )
+
+    result = controller.run(
+        root,
+        structural_files={"default": ["tests/test_a.py", "tests/test_b.py"]},
+        execution_mode="batch",
+        cache_dir=tmp_path / "cache",
+    )
+
+    assert result["status"] == "passed"
+    assert result["counts"]["selected"] == 2
+    assert result["counts"]["executed"] == 2
+    assert sorted({row["file"] for row in result["units"]}) == [
+        "tests/test_a.py",
+        "tests/test_b.py",
+    ]
+
+
+def test_collection_files_protocol_rejects_noncanonical_paths(tmp_path):
+    """Non-blocking 1: sandbox.execute rejects noncanonical, duplicate, or empty collection_files."""
+    import pytest
+
+    from pytest_telescope.model import InfrastructureError
+
+    box = sandbox.Sandbox("/stand-in/bwrap", "/usr/bin/python3", (), "/usr/bin", "a" * 64, {})
+    bad_values = [
+        [],
+        ["."],
+        ["./tests/test_a.py"],
+        ["tests//test_a.py"],
+        ["tests/test_a.py/"],
+        ["../escape.py"],
+        ["/abs/test_a.py"],
+        ["tests/test_a.py", "tests/test_a.py"],
+        ["tests/test_\x01a.py"],
+        "tests/test_a.py",
+    ]
+    with sandbox.invocation(tmp_path) as inv_dir:
+        frozen = inv_dir / "project"
+        frozen.mkdir()
+        for bad in bad_values:
+            with pytest.raises(InfrastructureError, match="collection file scope"):
+                sandbox.execute(
+                    box,
+                    frozen,
+                    [],
+                    {},
+                    5,
+                    root=tmp_path,
+                    invocation_directory=inv_dir,
+                    request={
+                        "mode": "collection",
+                        "registry": [],
+                        "selectors": [],
+                        "context_id": "b" * 64,
+                        "collection_files": bad,
+                    },
+                )
+
+
+def test_scoped_planning_groups_inventory_linearly_per_file(tmp_path, monkeypatch):
+    """Non-blocking 3: inventory entries are pre-grouped in O(N) instead of calling _file_digest O(F*N)."""
+    root = tmp_path / "proj"
+    root.mkdir()
+    files = {
+        f"tests/test_m{i}.py": (
+            "import pytest\n"
+            "pytestmark = pytest.mark.telescope(inputs=[])\n"
+            f"def test_m{i}(): assert True\n"
+        )
+        for i in range(4)
+    }
+    _write_project(root, files)
+
+    def forbidden_file_digest(*args, **kwargs):
+        raise AssertionError("O(F*N) _file_digest scan should not be called by controller.run")
+
+    monkeypatch.setattr(controller, "_file_digest", forbidden_file_digest)
+
+    result = controller.run(
+        root,
+        execution_mode="batch",
+        cache_dir=tmp_path / "cache",
+    )
+
+    assert result["status"] == "passed"
+    assert result["counts"]["executed"] == 4

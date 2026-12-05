@@ -2017,13 +2017,17 @@ def execute(
             type(collection_files) is not list
             or not collection_files
             or len(collection_files) > 100_000
+            or len(set(collection_files)) != len(collection_files)
             or any(
                 type(name) is not str
                 or not name
+                or len(name.encode("utf-8", errors="surrogatepass")) > 4096
                 or name.startswith("/")
+                or name.endswith("/")
                 or "\\" in name
-                or "\x00" in name
-                or ".." in name.split("/")
+                or any(ord(char) < 32 for char in name)
+                or len(name.split("/")) > 64
+                or any(part in ("", ".", "..") for part in name.split("/"))
                 for name in collection_files
             )
         ):

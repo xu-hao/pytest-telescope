@@ -1220,13 +1220,17 @@ def main(request=None, *, ordinary=False):
             type(raw_files) is not list
             or not raw_files
             or len(raw_files) > 100_000
+            or len(set(raw_files)) != len(raw_files)
             or any(
                 type(name) is not str
                 or not name
+                or len(name.encode("utf-8", errors="surrogatepass")) > 4096
                 or name.startswith("/")
+                or name.endswith("/")
                 or "\\" in name
-                or "\x00" in name
-                or ".." in name.split("/")
+                or any(ord(char) < 32 for char in name)
+                or len(name.split("/")) > 64
+                or any(part in ("", ".", "..") for part in name.split("/"))
                 for name in raw_files
             )
         ):
@@ -1253,6 +1257,7 @@ def main(request=None, *, ordinary=False):
             self.guard_items = None
             self.guard_registry = None
             self.fixture_metadata_error = False
+            self.visited_files = set()
 
         @pytest.hookimpl(tryfirst=True)
         def pytest_configure(self, config):
@@ -1275,10 +1280,11 @@ def main(request=None, *, ordinary=False):
                 "markers", "telescope: literal per-case input and reuse declarations"
             )
 
-        @pytest.hookimpl(tryfirst=True)
+        @pytest.hookimpl(wrapper=True, tryfirst=True)
         def pytest_ignore_collect(self, collection_path, config):
+            result = yield
             if allowed_files is None:
-                return None
+                return result
             if collection_path == PROJECT_ROOT:
                 return False
             try:
@@ -1288,6 +1294,19 @@ def main(request=None, *, ordinary=False):
             if collection_path.is_dir():
                 return filename not in allowed_dirs
             return filename not in allowed_files
+
+        @pytest.hookimpl(wrapper=True, tryfirst=True)
+        def pytest_collect_file(self, file_path, parent):
+            result = yield
+            if allowed_files is not None and result:
+                try:
+                    filename = project_file(file_path)
+                except (ValueError, OSError):
+                    invalid("collected file escaped the project namespace")
+                if filename not in allowed_files:
+                    invalid("collected file is outside declared collection scope")
+                self.visited_files.add(filename)
+            return result
 
         @pytest.hookimpl(hookwrapper=True, tryfirst=True)
         def pytest_generate_tests(self, metafunc):
@@ -1568,6 +1587,12 @@ def main(request=None, *, ordinary=False):
             yield
             self.session = session
             self.unchanged(session)
+            if (
+                allowed_files is not None
+                and not collection_failed
+                and self.visited_files != allowed_files
+            ):
+                invalid("collected file set differs from declared collection scope")
             self.checkpoint = not collection_failed and self.selection is not None
             if mode != "collection" and self.checkpoint:
                 selected_ids[:] = [case_identity(item.nodeid) for item in session.items]
