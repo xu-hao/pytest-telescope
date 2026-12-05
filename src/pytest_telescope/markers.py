@@ -86,6 +86,7 @@ def validate_kwargs(kwargs):
         "distributions",
         "env",
         "tools",
+        "absent",
     }:
         raise MarkerError("telescoped=False cannot be combined with scope declarations")
     return kwargs

@@ -103,7 +103,7 @@ class Manifest:
     def item_scope_key(self, item):
         if self.dep_graph is None:
             return ()
-        return self.dep_graph.item_targets(item["file"], item["owners"])
+        return self.dep_graph.item_scope_key(item["file"], item["owners"])
 
     @cached_property
     def registry_by_id(self):
@@ -819,6 +819,7 @@ def load(root, *, cache_dir=None, suite_names=None, structural_files=None, use_d
         distributions=distributions,
         tool_definitions=tool_definitions,
         suites=configured_suites,
+        excluded=excluded,
     )
     global_env = environment_names(spec.get("env", []))
     inventory = set()
@@ -938,6 +939,11 @@ def load(root, *, cache_dir=None, suite_names=None, structural_files=None, use_d
     # Parameter siblings are alternatives: only this parameter plus unconditional
     # enclosing declarations are known to coexist before actual collection.
     for row in registry:
+        if graph is None and row["kwargs"].get("telescoped") is True and not scoping(row):
+            raise DeclarationError(
+                "telescoped=True requires [tool.pytest_telescope.dependency_graph] enabled = true"
+                " or explicit scope fields"
+            )
         selected_tools = set(defaults.tools)
         env = set(global_env) | set(defaults.env)
         scoped = False
@@ -972,7 +978,7 @@ def load(root, *, cache_dir=None, suite_names=None, structural_files=None, use_d
         cache = defaults.cache
         for filename in files:
             if graph is not None:
-                resolved_scope = graph.resolve_file_union(filename)
+                resolved_scope, _ = graph.resolve_file_union(filename)
                 inputs.update(resolved_scope.inputs)
                 absent.update(resolved_scope.absent)
                 metadata.update(resolved_scope.distributions)
@@ -1118,17 +1124,26 @@ def scoped_item(manifest, item):
     if manifest.dep_graph is not None:
         return manifest.dep_graph.item_is_scoped(item, registry)
     rows = [registry[origin] for origin in item["origins"]]
-    explicit = [row for row in rows if "telescoped" in row["kwargs"]]
-    if explicit:
-        max_depth = max(len(row["owner"]) for row in explicit)
+    inner_rows = [row for row in rows if row["owner"]]
+    inner_explicit = [row for row in inner_rows if "telescoped" in row["kwargs"]]
+    if inner_explicit:
+        max_depth = max(len(row["owner"]) for row in inner_explicit)
         deepest = [
-            row["kwargs"]["telescoped"] for row in explicit if len(row["owner"]) == max_depth
+            row["kwargs"]["telescoped"] for row in inner_explicit if len(row["owner"]) == max_depth
         ]
         if len(set(deepest)) > 1:
             raise DeclarationError("conflicting telescoped values on the same test owner")
-        if deepest[0] is False:
-            return False
-    return any(scoping(row) for row in rows)
+        return deepest[0]
+    if any(scoping(row) for row in inner_rows):
+        return True
+    mod_rows = [row for row in rows if not row["owner"]]
+    mod_explicit = [row for row in mod_rows if "telescoped" in row["kwargs"]]
+    if mod_explicit:
+        vals = [row["kwargs"]["telescoped"] for row in mod_explicit]
+        if len(set(vals)) > 1:
+            raise DeclarationError("conflicting telescoped values on the same test owner")
+        return vals[0]
+    return any(scoping(row) for row in mod_rows)
 
 
 def case_unit(manifest, item, suite):

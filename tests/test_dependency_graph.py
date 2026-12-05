@@ -947,3 +947,375 @@ def test_ordinary():
     result = controller.run(tmp_path, cache_dir=cache)
     assert result["status"] == "passed", result
     assert sorted(row["route"] for row in result["units"]) == ["ordinary", "scoped"]
+
+
+def test_security_excluded_edges_symlinks_and_python_roots(tmp_path):
+    """Excluded-namespace edges, symlinked python_roots, and ::<module> overrides are refused; multi-hop safe symlinks work."""
+    _write(tmp_path, ".git/hook.py", "SECRET = 1\n")
+    _write(tmp_path, "pkg/__init__.py", "")
+    _write(tmp_path, "pkg/real.py", "VAL = 'chained'\n")
+    (tmp_path / "pkg/hop2.py").symlink_to("real.py")
+    (tmp_path / "pkg/hop1.py").symlink_to("hop2.py")
+    (tmp_path / "pkg/evil.py").symlink_to("../.git/hook.py")
+    _write(
+        tmp_path,
+        "tests/test_links.py",
+        """\
+from pathlib import Path
+from pkg.hop1 import VAL
+
+def test_multihop_symlink_works():
+    assert VAL == "chained"
+    assert Path("pkg/hop1.py").exists()
+    assert Path("pkg/hop2.py").exists()
+    assert Path("pkg/real.py").exists()
+    assert not Path("pkg/evil.py").exists()
+    assert not Path(".git/hook.py").exists()
+""",
+    )
+    _write(
+        tmp_path,
+        "pyproject.toml",
+        """\
+[tool.pytest.ini_options]
+pythonpath = ["."]
+
+[tool.pytest_telescope]
+test_roots = ["tests"]
+
+[tool.pytest_telescope.dependency_graph]
+enabled = true
+""",
+    )
+    cache = tmp_path.parent / (tmp_path.name + "-cache")
+    res = controller.run(tmp_path, cache_dir=cache)
+    assert res["status"] == "passed", res
+
+    # Direct .py edge targeting excluded namespace (.git) must be refused.
+    _write(
+        tmp_path,
+        "pyproject.toml",
+        """\
+[tool.pytest_telescope]
+test_roots = ["tests"]
+
+[tool.pytest_telescope.dependency_graph]
+enabled = true
+
+[tool.pytest_telescope.dependency_graph.edges]
+"tests/test_links.py::test_multihop_symlink_works" = [".git/hook.py::SECRET"]
+""",
+    )
+    with pytest.raises(DeclarationError, match="excluded"):
+        model.load(tmp_path)
+
+    # Symlinked python_roots must be refused.
+    outside = tmp_path.parent / (tmp_path.name + "-outside")
+    outside.mkdir(exist_ok=True)
+    (tmp_path / "linked_root").symlink_to(outside)
+    _write(
+        tmp_path,
+        "pyproject.toml",
+        """\
+[tool.pytest_telescope]
+test_roots = ["tests"]
+
+[tool.pytest_telescope.dependency_graph]
+enabled = true
+python_roots = ["linked_root"]
+""",
+    )
+    with pytest.raises(DeclarationError, match="symlink"):
+        model.load(tmp_path)
+
+    # ::<module> in overrides must be refused.
+    _write(
+        tmp_path,
+        "pyproject.toml",
+        """\
+[tool.pytest_telescope]
+test_roots = ["tests"]
+
+[tool.pytest_telescope.dependency_graph]
+enabled = true
+
+[tool.pytest_telescope.dependency_graph.overrides."tests/test_links.py::<module>"]
+telescoped = false
+""",
+    )
+    with pytest.raises(DeclarationError, match="invalid definition name"):
+        model.load(tmp_path)
+
+
+def test_pool_consistency_for_discover_false_edges_and_marker_opt_in(tmp_path):
+    """discover=false with override edges and marker telescoped=True over config telescoped=false stay in pool."""
+    _write(
+        tmp_path,
+        "pyproject.toml",
+        """\
+[tool.pytest.ini_options]
+pythonpath = ["."]
+
+[tool.pytest_telescope]
+test_roots = ["tests"]
+
+[tool.pytest_telescope.dependency_graph]
+enabled = true
+
+[tool.pytest_telescope.dependency_graph.overrides."tests/test_pool.py::test_manual_edge"]
+discover = false
+edges = ["pkg/only_edge.py::VALUE"]
+
+[tool.pytest_telescope.dependency_graph.overrides."tests/test_pool.py::test_marker_wins"]
+telescoped = false
+""",
+    )
+    _write(tmp_path, "pkg/__init__.py", "")
+    _write(tmp_path, "pkg/only_edge.py", "VALUE = 'edge-ok'\n")
+    _write(tmp_path, "pkg/re_opted.py", "REOPT = 'marker-won'\n")
+    _write(
+        tmp_path,
+        "tests/test_pool.py",
+        """\
+from pathlib import Path
+import pytest
+
+def test_manual_edge():
+    assert Path("pkg/only_edge.py").exists()
+
+@pytest.mark.telescope(telescoped=True)
+def test_marker_wins():
+    from pkg.re_opted import REOPT
+    assert REOPT == "marker-won"
+    assert Path("pkg/re_opted.py").exists()
+""",
+    )
+    cache = tmp_path.parent / (tmp_path.name + "-cache")
+    res = controller.run(tmp_path, cache_dir=cache)
+    assert res["status"] == "passed", res
+    assert [row["route"] for row in res["units"]] == ["scoped", "scoped"]
+
+    # explain() on file target with discover=false includes override edge provenance.
+    _write(
+        tmp_path,
+        "pyproject.toml",
+        """\
+[tool.pytest.ini_options]
+pythonpath = ["."]
+
+[tool.pytest_telescope]
+test_roots = ["tests"]
+
+[tool.pytest_telescope.dependency_graph]
+enabled = true
+
+[tool.pytest_telescope.dependency_graph.overrides."tests/test_pool.py"]
+discover = false
+inputs = ["pkg/only_edge.py"]
+""",
+    )
+    manifest = model.load(tmp_path)
+    explained = manifest.dep_graph.explain("tests/test_pool.py")
+    assert set(explained["provenance"]) == set(explained["inputs"])
+
+
+def test_routing_consistency_without_dep_graph_and_for_inherited_and_nested_classes(tmp_path):
+    """Worker and controller agree on module opt-out + inner scope, telescoped=True refusal, inherited & nested classes."""
+    # Case A: without dependency_graph, telescoped=True without scope fields is refused.
+    _write(
+        tmp_path,
+        "pyproject.toml",
+        """\
+[tool.pytest_telescope]
+test_roots = ["tests"]
+""",
+    )
+    _write(
+        tmp_path,
+        "tests/test_bad_marker.py",
+        """\
+import pytest
+
+@pytest.mark.telescope(telescoped=True)
+def test_bad():
+    assert True
+""",
+    )
+    with pytest.raises(DeclarationError, match="telescoped=True"):
+        model.load(tmp_path)
+
+    # Case B: without dependency_graph, module telescoped=False + inner inputs=[...] runs mixed cleanly.
+    (tmp_path / "tests/test_bad_marker.py").unlink()
+    _write(tmp_path, "host_flag.txt", "host\n")
+    _write(tmp_path, "pkg/a.py", "A = 1\n")
+    _write(
+        tmp_path,
+        "tests/test_mod_optout.py",
+        """\
+from pathlib import Path
+import pytest
+
+pytestmark = pytest.mark.telescope(telescoped=False)
+
+def test_ordinary():
+    assert Path("host_flag.txt").exists()
+
+@pytest.mark.telescope(inputs=["pkg/a.py"])
+def test_inner_scoped():
+    assert Path("pkg/a.py").exists()
+    assert not Path("host_flag.txt").exists()
+""",
+    )
+    cache = tmp_path.parent / (tmp_path.name + "-cache")
+    res_b = controller.run(tmp_path, cache_dir=cache)
+    assert res_b["status"] == "passed", res_b
+    assert sorted(row["route"] for row in res_b["units"]) == ["ordinary", "scoped"]
+
+    # Case C: with dependency_graph, inherited test method and nested test class overrides match worker.
+    (tmp_path / "tests/test_mod_optout.py").unlink()
+    _write(
+        tmp_path,
+        "pyproject.toml",
+        """\
+[tool.pytest.ini_options]
+pythonpath = ["."]
+
+[tool.pytest_telescope]
+test_roots = ["tests"]
+
+[tool.pytest_telescope.dependency_graph]
+enabled = true
+
+[tool.pytest_telescope.dependency_graph.overrides."tests/test_classes.py::TestSub"]
+telescoped = false
+
+[tool.pytest_telescope.dependency_graph.overrides."tests/test_classes.py::TestOuter.TestInner"]
+telescoped = false
+""",
+    )
+    _write(
+        tmp_path,
+        "tests/test_classes.py",
+        """\
+from pathlib import Path
+
+class _Base:
+    def test_inherited(self):
+        assert True
+
+class TestSub(_Base):
+    pass
+
+class TestScopedSub(_Base):
+    pass
+
+class TestOuter:
+    class TestInner:
+        def test_nested(self):
+            assert Path("host_flag.txt").exists()
+
+    def test_outer_scoped(self):
+        assert not Path("host_flag.txt").exists()
+""",
+    )
+    res_c = controller.run(tmp_path, cache_dir=cache)
+    assert res_c["status"] == "passed", res_c
+    # TestSub.test_inherited (ordinary), TestScopedSub.test_inherited (scoped),
+    # TestOuter.TestInner.test_nested (ordinary), TestOuter.test_outer_scoped (scoped).
+    assert sorted(row["route"] for row in res_c["units"]) == [
+        "ordinary",
+        "ordinary",
+        "scoped",
+        "scoped",
+    ]
+
+
+def test_plugins_super_fixture_shadowed_local_import_imported_fixture_and_alias(tmp_path):
+    """Covers pytest_plugins package inits, super-fixture shadowing, local import shadowing, imported fixtures, and `import pkg.sub as pkg`."""
+    _write(
+        tmp_path,
+        "pyproject.toml",
+        """\
+[tool.pytest.ini_options]
+pythonpath = ["."]
+
+[tool.pytest_telescope]
+test_roots = ["tests"]
+
+[tool.pytest_telescope.dependency_graph]
+enabled = true
+""",
+    )
+    _write(tmp_path, "pkg/__init__.py", "")
+    _write(tmp_path, "pkg/sub/__init__.py", "")
+    _write(tmp_path, "pkg/sub/mod.py", "VAL = 'alias-ok'\n")
+    _write(tmp_path, "pkg/plugin_dep.py", "PLUG = 'plug-ok'\n")
+    _write(
+        tmp_path,
+        "pkg/sub/my_plugin.py",
+        """\
+import pytest
+
+@pytest.fixture
+def plugin_fx():
+    from pkg.plugin_dep import PLUG
+    return PLUG
+""",
+    )
+    _write(tmp_path, "pkg/outer_dep.py", "OUTER = 'outer-ok'\n")
+    _write(tmp_path, "pkg/fx_dep.py", "IMP_FX = 'imp-fx-ok'\n")
+    _write(
+        tmp_path,
+        "pkg/shared_fixtures.py",
+        """\
+import pytest
+
+@pytest.fixture
+def imported_fx():
+    from pkg.fx_dep import IMP_FX
+    return IMP_FX
+""",
+    )
+    _write(tmp_path, "pkg/real_helper.py", "def helper():\n    return 'real-helper'\n")
+    _write(
+        tmp_path,
+        "tests/conftest.py",
+        """\
+import pytest
+from pkg.shared_fixtures import imported_fx  # noqa: F401
+
+pytest_plugins = ["pkg.sub.my_plugin"]
+
+@pytest.fixture
+def client():
+    from pkg.outer_dep import OUTER
+    return OUTER
+""",
+    )
+    _write(
+        tmp_path,
+        "tests/test_edge_cases.py",
+        """\
+import pytest
+import pkg.sub.mod as pkg
+
+helper = None
+
+@pytest.fixture
+def client(client):
+    return client + "+wrapped"
+
+def test_all_edges(plugin_fx, imported_fx, client):
+    from pkg.real_helper import helper
+    assert plugin_fx == "plug-ok"
+    assert imported_fx == "imp-fx-ok"
+    assert client == "outer-ok+wrapped"
+    assert helper() == "real-helper"
+    assert pkg.VAL == "alias-ok"
+""",
+    )
+    cache = tmp_path.parent / (tmp_path.name + "-cache")
+    res = controller.run(tmp_path, cache_dir=cache)
+    assert res["status"] == "passed", res
+    assert len(res["units"]) == 1
+    assert res["units"][0]["route"] == "scoped"

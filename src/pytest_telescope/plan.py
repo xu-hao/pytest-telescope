@@ -53,7 +53,7 @@ def make_plan(root, *, suites=None, structural_files=None, cache_dir=None):
                     "include_conftest": manifest.dep_graph.config.include_conftest,
                     "cache": manifest.dep_graph.config.cache,
                     "files": {
-                        filename: list(manifest.dep_graph.resolve_file_union(filename).inputs)
+                        filename: list(manifest.dep_graph.resolve_file_union(filename)[0].inputs)
                         for filename in manifest.inventory
                     },
                 }
