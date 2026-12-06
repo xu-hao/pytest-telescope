@@ -719,3 +719,76 @@ revalidation. Each group's capture and inspection run in that order in one of th
 does not depend on the worker count. A guarded run with incomplete pre-admission
 observations can report guard state `unavailable` without inferring whether any bodies
 ran.
+
+## Cached definition dependency graph
+
+Optional static dependency discovery under `[tool.pytest_telescope.dependency_graph]`
+builds a bounded, cached **module-level definition dependency graph** over project Python
+source so tests only need to declare direct non-import dependencies (if any) and
+pytest-telescope computes the transitive closure automatically.
+
+Nodes in the graph are `(file_path, def_name)` pairs, where `def_name` is:
+
+- `<module>` — top-level code executed when a module is imported (top-level imports,
+  module constants, decorators, default argument expressions, class bases and class-body
+  statements, excluding `if TYPE_CHECKING:` and `if __name__ == "__main__":`).
+- A top-level `def`, `async def`, `class`, or assignment name (e.g. `pkg/core.py::helper`).
+- A class method `ClassName.method_name` (e.g. `tests/test_api.py::TestAPI.test_auth`).
+
+Importing a module always adds an edge to its `<module>` node (and every ancestor package
+`__init__.py::<module>`), without pulling in the bodies or local imports of uncalled
+functions. Referencing a function, class, or fixture follows its own references, local
+imports, and transitive callees, so lazy local imports stay scoped to the definitions that
+actually call them rather than collapsing mutually importing files into a single cycle.
+Fixture parameters, `@pytest.mark.usefixtures`, `autouse=True` fixtures, and literal
+`pytest_plugins` across applicable `conftest.py` files are matched at definition
+granularity.
+
+Per-file AST summaries are pure functions of file bytes, keyed by SHA-256 and cached under
+`<cache_dir>/dep_graph/` (bypassed with `--no-cache` or `cache = false`). Cross-module
+edges, transitive closure, and configuration overrides are resolved deterministically in
+memory over those summaries and projected to canonical project inputs that remain subject
+to Bubblewrap's [one-path rule](bubblewrap.md#one-path-for-every-file) and fail-closed
+verification.
+
+```toml
+[tool.pytest_telescope.dependency_graph]
+enabled = true
+default_scoped = true       # default when enabled; every suite test is scoped unless opted out
+python_roots = ["src", "."] # optional; auto-inferred from pythonpath, suite roots, src/, and "."
+include_conftest = true     # default; include ancestor conftest.py files and their closure
+cache = true                # default; cache per-file AST summaries by SHA-256
+
+[tool.pytest_telescope.dependency_graph.edges]
+"pkg/runner.py::spawn" = ["pkg/worker.py::main", "data/template.txt"]
+
+[tool.pytest_telescope.dependency_graph.overrides."tests/test_host_only.py"]
+telescoped = false
+
+[tool.pytest_telescope.dependency_graph.overrides."tests/test_mixed.py::test_live"]
+telescoped = false
+
+[tool.pytest_telescope.dependency_graph.overrides."tests/test_extra.py"]
+inputs = ["data/fixture.json"]
+edges = ["pkg/cli.py::entry"]
+bundles = ["shared"]
+env = ["MY_FLAG"]
+```
+
+- **Direct non-import edges (`edges`)**: Attach direct Python node targets
+  (`path.py::<module>`, `path.py::def_name`, `path.py::Class.method`) or non-Python
+  paths/globs to the owning module or definition; every test that transitively reaches
+  that definition inherits the edge and its transitive closure.
+- **Per-file and per-definition overrides (`overrides`)**: Add `inputs`, `edges`,
+  `bundles`, `distributions`, `env`, `tools`, `absent`, or `cache`, disable static
+  discovery for a target with `discover = false`, or opt a file, class, or single test
+  out of scoping with `telescoped = false` (or back in with `telescoped = true`).
+- **Literal marker opt-out/opt-in**: `@pytest.mark.telescope(telescoped=False)` (or
+  module-level `pytestmark = pytest.mark.telescope(telescoped=False)`) opts a test or
+  module out to ordinary host execution; `@pytest.mark.telescope(telescoped=True)` opts
+  in when `default_scoped = false` or inside an opted-out module. `telescoped=False`
+  cannot be combined with scope fields on the same marker call or override table.
+- **Inspection CLI**: Run `pytest-telescope deps [target ...]` (where each target is
+  `path/to/test.py` or `path/to/test.py::def_name`) to print the resolved inputs and
+  shortest-path provenance for each file.
+

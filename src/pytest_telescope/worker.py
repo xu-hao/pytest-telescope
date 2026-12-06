@@ -1012,6 +1012,35 @@ def main(request=None, *, ordinary=False):
         raise ValueError("invalid declaration registry")
     registry_ids, scoped_origins = set(), set()
     origin_files = {}
+    origin_owner_depth = {}
+    origin_telescoped = {}
+    ordinary_routing = request.get("ordinary_routing") if ordinary else None
+    if ordinary_routing is not None:
+        if (
+            type(ordinary_routing) is not dict
+            or set(ordinary_routing) != {"default_scoped", "file_overrides", "owner_overrides"}
+            or type(ordinary_routing["default_scoped"]) is not bool
+            or type(ordinary_routing["file_overrides"]) is not dict
+            or type(ordinary_routing["owner_overrides"]) is not dict
+        ):
+            raise ValueError("invalid ordinary routing metadata")
+        for fname, flag in ordinary_routing["file_overrides"].items():
+            if type(fname) is not str or type(flag) is not bool:
+                raise ValueError("invalid ordinary routing file override")
+        for fname, entries in ordinary_routing["owner_overrides"].items():
+            if type(fname) is not str or type(entries) is not dict:
+                raise ValueError("invalid ordinary routing owner override")
+            for digest, pair in entries.items():
+                if (
+                    type(digest) is not str
+                    or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                    or type(pair) is not list
+                    or len(pair) != 2
+                    or type(pair[0]) is not int
+                    or pair[0] < 1
+                    or type(pair[1]) is not bool
+                ):
+                    raise ValueError("invalid ordinary routing owner entry")
     for row in registry:
         if type(row) is not dict or set(row) != {
             "id",
@@ -1050,6 +1079,9 @@ def main(request=None, *, ordinary=False):
             raise ValueError("duplicate declaration position")
         registry_ids.add(row["id"])
         origin_files[row["id"]] = filename
+        origin_owner_depth[row["id"]] = len(row["owner"])
+        if "telescoped" in row["kwargs"]:
+            origin_telescoped[row["id"]] = row["kwargs"]["telescoped"]
         source_calls[key] = (row["id"], canonical(row["kwargs"]))
         if SCOPE_FIELDS.intersection(row["kwargs"]):
             scoped_origins.add(row["id"])
@@ -1569,10 +1601,57 @@ def main(request=None, *, ordinary=False):
             self.actual_selection = tuple(chosen)
             if ordinary:
                 # Scoped cases of mixed files never reach fixture setup on the host.
+                def _ordinary_case_scoped(row_data):
+                    row_origins = row_data["origins"]
+                    inner_t = [
+                        (origin_owner_depth[oid], origin_telescoped[oid])
+                        for oid in row_origins
+                        if oid in origin_telescoped and origin_owner_depth[oid] > 0
+                    ]
+                    if inner_t:
+                        max_d = max(d for d, _ in inner_t)
+                        vals = [v for d, v in inner_t if d == max_d]
+                        if len(set(vals)) > 1:
+                            invalid("conflicting telescoped values on the same test owner")
+                        return vals[0]
+                    if ordinary_routing is not None:
+                        owner_map = ordinary_routing["owner_overrides"].get(row_data["file"], {})
+                        matched = [
+                            tuple(owner_map[o]) for o in row_data["owners"] if o in owner_map
+                        ]
+                        if matched:
+                            max_d = max(d for d, _ in matched)
+                            vals = [v for d, v in matched if d == max_d]
+                            if len(set(vals)) > 1:
+                                invalid("conflicting telescoped overrides on the same test owner")
+                            return vals[0]
+                    if any(
+                        oid in scoped_origins and origin_owner_depth[oid] > 0 for oid in row_origins
+                    ):
+                        return True
+                    mod_t = [
+                        origin_telescoped[oid]
+                        for oid in row_origins
+                        if oid in origin_telescoped and origin_owner_depth[oid] == 0
+                    ]
+                    if mod_t:
+                        if len(set(mod_t)) > 1:
+                            invalid("conflicting telescoped values on the same test owner")
+                        return mod_t[0]
+                    if ordinary_routing is not None:
+                        file_ov = ordinary_routing["file_overrides"].get(row_data["file"])
+                        if file_ov is not None:
+                            return file_ov
+                    if not scoped_origins.isdisjoint(row_origins):
+                        return True
+                    if ordinary_routing is not None:
+                        return ordinary_routing["default_scoped"]
+                    return False
+
                 chosen = [
                     item
                     for item in chosen
-                    if scoped_origins.isdisjoint(self.captured[item.nodeid][1]["origins"])
+                    if not _ordinary_case_scoped(self.captured[item.nodeid][1])
                 ]
             chosen_set = set(chosen)
             deselected = [item for item in items if item not in chosen_set]

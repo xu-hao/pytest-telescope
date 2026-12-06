@@ -42,6 +42,11 @@ def session(manifest, suite, files, options, selectors, selection_disabled, *, c
         collect_only=collect_only,
         allow_unknown_selectors=True,
         metadata=False,
+        **(
+            {"ordinary_routing": manifest.dep_graph.ordinary_routing_for_files(files)}
+            if manifest.dep_graph is not None
+            else {}
+        ),
         args=[
             "-c",
             str(root / suite.config),

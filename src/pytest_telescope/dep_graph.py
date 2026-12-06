@@ -1,0 +1,2322 @@
+"""Cached module-level definition dependency graph for static input discovery.
+
+Nodes are ``(file_path, def_name)`` pairs where ``def_name`` is ``"<module>"``
+(module-level execution on import), a top-level function/class/constant name, or
+``"ClassName.method_name"`` for class methods.
+
+Per-file AST summaries are pure functions of file bytes, keyed by SHA-256 and
+optionally cached under ``<cache_dir>/dep_graph/``. Cross-module edges, pytest
+fixture links, configured non-import edges, and per-file/per-definition overrides
+are resolved deterministically in memory over those summaries and projected to
+bounded canonical project inputs for Bubblewrap views.
+"""
+
+import ast
+import hashlib
+import json
+import os
+import posixpath
+import tempfile
+from collections import deque
+from dataclasses import dataclass, field
+from pathlib import Path, PurePosixPath
+
+from . import markers
+from .model import (
+    MAX_INPUT_PATHS,
+    DeclarationError,
+    canonical_path,
+    environment_names,
+    excluded_namespace,
+    mapping,
+    regular_bytes,
+    relative,
+    sequence,
+    walk_bounded,
+)
+from .result import owner_identity
+
+CACHE_VERSION = "dep-graph-summary-v1"
+MODULE_NODE = "<module>"
+MAX_EDGES = 16_384
+MAX_EDGE_TARGETS = 256
+MAX_OVERRIDES = 16_384
+MAX_PYTHON_ROOTS = 64
+MAX_REEXPORT_HOPS = 32
+MAX_CLOSURE_NODES = 200_000
+MAX_CACHE_BYTES = 16 * 1024 * 1024
+MAX_SYMLINK_HOPS = 64
+
+_LIFECYCLE_METHODS = frozenset(
+    {
+        "__init__",
+        "__new__",
+        "__init_subclass__",
+        "setup_method",
+        "teardown_method",
+        "setup_class",
+        "teardown_class",
+        "setUp",
+        "tearDown",
+        "setUpClass",
+        "tearDownClass",
+    }
+)
+
+
+@dataclass(frozen=True)
+class OverrideSpec:
+    target: str
+    telescoped: bool | None = None
+    discover: bool | None = None
+    inputs: tuple[str, ...] = ()
+    edges: tuple[str, ...] = ()
+    bundles: tuple[str, ...] = ()
+    distributions: tuple[str, ...] = ()
+    env: tuple[str, ...] = ()
+    tools: tuple[str, ...] = ()
+    absent: tuple[str, ...] = ()
+    cache: bool | None = None
+
+
+@dataclass(frozen=True)
+class DepGraphConfig:
+    enabled: bool
+    default_scoped: bool
+    python_roots: tuple[str, ...]
+    include_conftest: bool
+    cache: bool
+    edges: dict[tuple[str, str], tuple[str, ...]]
+    overrides: dict[tuple[str, str | None], OverrideSpec]
+
+
+@dataclass(frozen=True)
+class ResolvedScope:
+    inputs: tuple[str, ...]
+    absent: tuple[str, ...]
+    distributions: tuple[str, ...]
+    env: tuple[str, ...]
+    tools: tuple[str, ...]
+    cache: bool
+
+
+@dataclass
+class _NodeSummary:
+    kind: str
+    ast_sha256: str
+    refs: tuple[str, ...]
+    attr_refs: tuple[tuple[str, ...], ...]
+    local_imports: tuple[dict, ...]
+    fixture_params: tuple[str, ...]
+    is_fixture: bool
+    autouse: bool
+    fixture_name: str | None
+    methods: tuple[str, ...] = ()
+
+
+@dataclass
+class _FileSummary:
+    sha256: str
+    top_imports: tuple[dict, ...]
+    all_exports: tuple[str, ...] | None
+    pytest_plugins: tuple[str, ...]
+    defs: dict[str, _NodeSummary]
+    classes: dict[str, tuple[str, ...]] = field(default_factory=dict)
+
+
+def _valid_def_name(name, *, allow_module=True):
+    if name == MODULE_NODE:
+        return allow_module
+    parts = name.split(".")
+    return 1 <= len(parts) <= 16 and all(part.isidentifier() for part in parts)
+
+
+def parse_node_ref(text, label, *, allow_file_only=False, allow_module=True):
+    """Parse ``path.py``, ``path.py::<module>``, ``path.py::def``, or ``path.py::Cls.m``."""
+    if type(text) is not str or not text or len(text) > 4096:
+        raise DeclarationError(f"{label} requires a nonempty node reference string")
+    if "::" in text:
+        file_part, def_part = text.split("::", 1)
+        if not canonical_path(file_part) or not file_part.endswith(".py"):
+            raise DeclarationError(f"{label} requires a canonical project-relative Python file")
+        if not _valid_def_name(def_part, allow_module=allow_module):
+            raise DeclarationError(f"{label} has an invalid definition name: {def_part}")
+        return file_part, def_part
+    if not canonical_path(text) or not text.endswith(".py"):
+        raise DeclarationError(f"{label} requires a canonical project-relative Python file")
+    return text, None if allow_file_only else MODULE_NODE
+
+
+def _has_symlink_component(root: Path, rel: str) -> bool:
+    if rel == ".":
+        return False
+    parts = Path(rel).parts
+    return any((root / Path(*parts[:depth])).is_symlink() for depth in range(1, len(parts) + 1))
+
+
+def _follow_safe_symlink_chain(root: Path, rel: str, excluded: set[str]) -> list[str] | None:
+    """Follow leaf symlinks inside root, returning every link plus final target or None if unsafe."""
+    if not canonical_path(rel) or excluded_namespace(root, rel, excluded):
+        return None
+    # Reject symlinked ancestor directories (matches model.parent_fd O_NOFOLLOW).
+    parts = Path(rel).parts
+    if any((root / Path(*parts[:depth])).is_symlink() for depth in range(1, len(parts))):
+        return None
+    chain: list[str] = []
+    seen: set[str] = set()
+    cur = rel
+    while True:
+        if cur in seen or len(seen) >= MAX_SYMLINK_HOPS:
+            return None
+        if not canonical_path(cur) or excluded_namespace(root, cur, excluded):
+            return None
+        cur_parts = Path(cur).parts
+        if any(
+            (root / Path(*cur_parts[:depth])).is_symlink() for depth in range(1, len(cur_parts))
+        ):
+            return None
+        path = root / cur
+        try:
+            st = os.lstat(path)
+        except OSError:
+            return None
+        import stat as stat_mod
+
+        if stat_mod.S_ISLNK(st.st_mode):
+            seen.add(cur)
+            chain.append(cur)
+            try:
+                text = os.readlink(path)
+            except OSError:
+                return None
+            if os.path.isabs(text) or "\x00" in text:
+                return None
+            cur = posixpath.normpath(posixpath.join(posixpath.dirname(cur), text))
+            continue
+        if stat_mod.S_ISREG(st.st_mode):
+            chain.append(cur)
+            return chain
+        return None
+
+
+def _is_type_checking_guard(test):
+    if isinstance(test, ast.Name) and test.id == "TYPE_CHECKING":
+        return True
+    if (
+        isinstance(test, ast.Attribute)
+        and test.attr == "TYPE_CHECKING"
+        and isinstance(test.value, ast.Name)
+    ):
+        return True
+    return False
+
+
+def _is_main_guard(test):
+    if not isinstance(test, ast.Compare) or len(test.ops) != 1 or len(test.comparators) != 1:
+        return False
+    if not isinstance(test.ops[0], ast.Eq):
+        return False
+    left, right = test.left, test.comparators[0]
+    return (
+        isinstance(left, ast.Name)
+        and left.id == "__name__"
+        and isinstance(right, ast.Constant)
+        and right.value == "__main__"
+    ) or (
+        isinstance(right, ast.Name)
+        and right.id == "__name__"
+        and isinstance(left, ast.Constant)
+        and left.value == "__main__"
+    )
+
+
+def _attr_chain(node):
+    parts = []
+    current = node
+    while isinstance(current, ast.Attribute):
+        parts.append(current.attr)
+        current = current.value
+    if isinstance(current, ast.Name):
+        parts.append(current.id)
+        parts.reverse()
+        return tuple(parts)
+    return None
+
+
+def _literal_strings(node):
+    if isinstance(node, ast.Constant) and type(node.value) is str:
+        return [node.value]
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        values = []
+        for elt in node.elts:
+            if isinstance(elt, ast.Constant) and type(elt.value) is str:
+                values.append(elt.value)
+            else:
+                return None
+        return values
+    return None
+
+
+def _fixture_info(decorators):
+    is_fixture = False
+    autouse = False
+    fixture_name = None
+    usefixtures = []
+    for dec in decorators:
+        call = dec if isinstance(dec, ast.Call) else None
+        target = dec.func if call is not None else dec
+        dotted = markers.dotted(target)
+        if dotted in ("pytest.fixture", "fixture") or dotted.endswith(".fixture"):
+            is_fixture = True
+            if call is not None:
+                for kw in call.keywords:
+                    if kw.arg == "autouse" and isinstance(kw.value, ast.Constant):
+                        if kw.value.value is True:
+                            autouse = True
+                    elif kw.arg == "name" and isinstance(kw.value, ast.Constant):
+                        if type(kw.value.value) is str and kw.value.value:
+                            fixture_name = kw.value.value
+        if call is not None and dotted == "pytest.mark.usefixtures":
+            for arg in call.args:
+                if isinstance(arg, ast.Constant) and type(arg.value) is str and arg.value:
+                    usefixtures.append(arg.value)
+    return is_fixture, autouse, fixture_name, usefixtures
+
+
+def _dynamic_import_from_call(node):
+    """Detect literal importlib.import_module('pkg.mod') and __import__('pkg.mod')."""
+    if not isinstance(node, ast.Call) or not node.args:
+        return None
+    dotted = markers.dotted(node.func)
+    if dotted not in ("importlib.import_module", "import_module", "__import__"):
+        return None
+    first = node.args[0]
+    if not isinstance(first, ast.Constant) or type(first.value) is not str or not first.value:
+        return None
+    mod = first.value
+    if dotted == "__import__":
+        return {
+            "kind": "import",
+            "module": mod,
+            "asname": mod.split(".")[0],
+            "level": 0,
+            "explicit_alias": False,
+        }
+    if mod.startswith("."):
+        pkg_arg = None
+        if len(node.args) >= 2 and isinstance(node.args[1], ast.Constant):
+            if type(node.args[1].value) is str:
+                pkg_arg = node.args[1].value
+        for kw in node.keywords:
+            if kw.arg == "package" and isinstance(kw.value, ast.Constant):
+                if type(kw.value.value) is str:
+                    pkg_arg = kw.value.value
+        if pkg_arg:
+            level = len(mod) - len(mod.lstrip("."))
+            rel = mod.lstrip(".")
+            parts = pkg_arg.split(".")
+            if level > 1:
+                parts = parts[: -(level - 1)] if level - 1 <= len(parts) else []
+            full = ".".join([*parts, rel]) if rel else ".".join(parts)
+            if full:
+                return {
+                    "kind": "import",
+                    "module": full,
+                    "asname": None,
+                    "level": 0,
+                    "explicit_alias": False,
+                }
+        return None
+    return {
+        "kind": "import",
+        "module": mod,
+        "asname": None,
+        "level": 0,
+        "explicit_alias": False,
+    }
+
+
+def _collect_expr_and_stmts(
+    nodes,
+    *,
+    refs,
+    attr_refs,
+    imports,
+    skip_nested_defs=False,
+    skip_type_checking=True,
+    skip_main_guard=False,
+):
+    """Iteratively collect name refs, dotted attribute chains, and imports."""
+    stack = list(reversed(nodes))
+    while stack:
+        node = stack.pop()
+        if node is None:
+            continue
+        if isinstance(node, ast.If):
+            if skip_type_checking and _is_type_checking_guard(node.test):
+                stack.extend(reversed(node.orelse))
+                continue
+            if skip_main_guard and _is_main_guard(node.test):
+                stack.extend(reversed(node.orelse))
+                continue
+            stack.extend(reversed(node.orelse))
+            stack.extend(reversed(node.body))
+            stack.append(node.test)
+            continue
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                asname = alias.asname or alias.name.split(".")[0]
+                imports.append(
+                    {
+                        "kind": "import",
+                        "module": alias.name,
+                        "asname": asname,
+                        "level": 0,
+                        "explicit_alias": alias.asname is not None,
+                    }
+                )
+            continue
+        if isinstance(node, ast.ImportFrom):
+            module = node.module or ""
+            level = node.level or 0
+            for alias in node.names:
+                asname = alias.asname or alias.name
+                imports.append(
+                    {
+                        "kind": "from",
+                        "module": module,
+                        "name": alias.name,
+                        "asname": asname,
+                        "level": level,
+                    }
+                )
+            continue
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if skip_nested_defs:
+                stack.extend(reversed(node.decorator_list))
+                stack.extend(reversed(node.args.defaults))
+                stack.extend(reversed(node.args.kw_defaults))
+                if node.returns is not None:
+                    stack.append(node.returns)
+                for arg in (
+                    *node.args.posonlyargs,
+                    *node.args.args,
+                    *node.args.kwonlyargs,
+                    *([node.args.vararg] if node.args.vararg else []),
+                    *([node.args.kwarg] if node.args.kwarg else []),
+                ):
+                    if arg.annotation is not None:
+                        stack.append(arg.annotation)
+                continue
+        if isinstance(node, ast.ClassDef) and skip_nested_defs:
+            stack.extend(reversed(node.body))
+            stack.extend(reversed(node.keywords))
+            stack.extend(reversed(node.bases))
+            stack.extend(reversed(node.decorator_list))
+            continue
+        if isinstance(node, ast.Call):
+            dyn = _dynamic_import_from_call(node)
+            if dyn is not None:
+                imports.append(dyn)
+        if isinstance(node, ast.Attribute):
+            chain = _attr_chain(node)
+            if chain is not None:
+                attr_refs.add(chain)
+                refs.add(chain[0])
+                continue
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            refs.add(node.id)
+            continue
+        children = list(ast.iter_child_nodes(node))
+        stack.extend(reversed(children))
+
+
+def _ast_hash(node):
+    return hashlib.sha256(ast.dump(node, include_attributes=False).encode("utf-8")).hexdigest()
+
+
+def _assigned_top_names(stmt):
+    names = []
+    if isinstance(stmt, ast.Assign):
+        for target in stmt.targets:
+            if isinstance(target, ast.Name):
+                names.append(target.id)
+    elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+        names.append(stmt.target.id)
+    return names
+
+
+def _param_names(func_node, *, is_method=False):
+    args = [
+        *(arg.arg for arg in func_node.args.posonlyargs),
+        *(arg.arg for arg in func_node.args.args),
+        *(arg.arg for arg in func_node.args.kwonlyargs),
+    ]
+    if is_method and args and args[0] in ("self", "cls"):
+        args = args[1:]
+    return args
+
+
+def _dedupe_imports(items):
+    seen = set()
+    result = []
+    for item in items:
+        key = (
+            item["kind"],
+            item["module"],
+            item.get("name"),
+            item.get("asname"),
+            item["level"],
+            bool(item.get("explicit_alias", False)),
+        )
+        if key not in seen:
+            seen.add(key)
+            result.append(item)
+    return tuple(result)
+
+
+def _merge_node_summary(existing: _NodeSummary, incoming: _NodeSummary) -> _NodeSummary:
+    """Conservatively union two conditional definitions sharing a name."""
+    combined_hash = hashlib.sha256(
+        (existing.ast_sha256 + ":" + incoming.ast_sha256).encode("utf-8")
+    ).hexdigest()
+    return _NodeSummary(
+        kind=existing.kind if existing.kind != "assign" else incoming.kind,
+        ast_sha256=combined_hash,
+        refs=tuple(sorted(set(existing.refs) | set(incoming.refs))),
+        attr_refs=tuple(sorted(set(existing.attr_refs) | set(incoming.attr_refs))),
+        local_imports=_dedupe_imports([*existing.local_imports, *incoming.local_imports]),
+        fixture_params=tuple(dict.fromkeys([*existing.fixture_params, *incoming.fixture_params])),
+        is_fixture=existing.is_fixture or incoming.is_fixture,
+        autouse=existing.autouse or incoming.autouse,
+        fixture_name=existing.fixture_name or incoming.fixture_name,
+        methods=tuple(dict.fromkeys([*existing.methods, *incoming.methods])),
+    )
+
+
+def _register_def(defs: dict[str, _NodeSummary], name: str, node: _NodeSummary):
+    if name in defs:
+        defs[name] = _merge_node_summary(defs[name], node)
+    else:
+        defs[name] = node
+
+
+def extract_file_summary(content: bytes, sha256: str) -> tuple[_FileSummary, int]:
+    """Parse bounded Python bytes into a path-independent definition summary and node count."""
+    if len(content) > markers.MAX_SOURCE:
+        raise DeclarationError(markers.oversize_message())
+    try:
+        tree = ast.parse(content)
+    except (SyntaxError, ValueError, RecursionError, MemoryError) as exc:
+        raise DeclarationError("cannot parse Python source for dependency graph") from exc
+
+    node_count = 0
+    pending = [(tree, 0)]
+    while pending:
+        node, depth = pending.pop()
+        node_count += 1
+        if node_count > markers.MAX_NODES:
+            raise DeclarationError(
+                f"Python syntax exceeds the static discovery limit of {markers.MAX_NODES:,} AST nodes"
+                " per file"
+            )
+        if depth > markers.MAX_DEPTH:
+            raise DeclarationError(
+                f"Python syntax exceeds the static discovery depth limit of {markers.MAX_DEPTH}"
+            )
+        for child in ast.iter_child_nodes(node):
+            pending.append((child, depth + 1))
+
+    top_imports = []
+    mod_refs = set()
+    mod_attr_refs = set()
+    all_exports = None
+    pytest_plugins = []
+    defs: dict[str, _NodeSummary] = {}
+    classes: dict[str, tuple[str, ...]] = {}
+
+    _collect_expr_and_stmts(
+        tree.body,
+        refs=mod_refs,
+        attr_refs=mod_attr_refs,
+        imports=top_imports,
+        skip_nested_defs=True,
+        skip_type_checking=True,
+        skip_main_guard=True,
+    )
+
+    top_stmts = []
+    stmt_stack = list(reversed(tree.body))
+    try_types = (ast.Try, ast.TryStar) if hasattr(ast, "TryStar") else (ast.Try,)
+    match_type = getattr(ast, "Match", None)
+    while stmt_stack:
+        stmt = stmt_stack.pop()
+        if isinstance(stmt, ast.If):
+            if _is_type_checking_guard(stmt.test) or _is_main_guard(stmt.test):
+                stmt_stack.extend(reversed(stmt.orelse))
+            else:
+                stmt_stack.extend(reversed(stmt.orelse))
+                stmt_stack.extend(reversed(stmt.body))
+            continue
+        if isinstance(stmt, try_types):
+            stmt_stack.extend(reversed(stmt.finalbody))
+            stmt_stack.extend(reversed(stmt.orelse))
+            for handler in reversed(stmt.handlers):
+                stmt_stack.extend(reversed(handler.body))
+            stmt_stack.extend(reversed(stmt.body))
+            continue
+        if match_type is not None and isinstance(stmt, match_type):
+            for case in reversed(stmt.cases):
+                stmt_stack.extend(reversed(case.body))
+            continue
+        if isinstance(stmt, (ast.With, ast.AsyncWith, ast.For, ast.AsyncFor, ast.While)):
+            stmt_stack.extend(reversed(stmt.body))
+            if hasattr(stmt, "orelse"):
+                stmt_stack.extend(reversed(stmt.orelse))
+            continue
+        top_stmts.append(stmt)
+
+    def _register_class(cls_stmt: ast.ClassDef, prefix: str = "", parent_usefix=()):
+        cls_qname = f"{prefix}.{cls_stmt.name}" if prefix else cls_stmt.name
+        cls_refs, cls_attrs, cls_imports = set(), set(), []
+        _collect_expr_and_stmts(
+            [*cls_stmt.decorator_list, *cls_stmt.bases, *cls_stmt.keywords, *cls_stmt.body],
+            refs=cls_refs,
+            attr_refs=cls_attrs,
+            imports=cls_imports,
+            skip_nested_defs=True,
+            skip_type_checking=True,
+        )
+        _, _, _, cls_usefix = _fixture_info(cls_stmt.decorator_list)
+        combined_usefix = (*parent_usefix, *cls_usefix)
+        methods = list(classes.get(cls_qname, ()))
+        for member in cls_stmt.body:
+            if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                qname = f"{cls_qname}.{member.name}"
+                if qname not in methods:
+                    methods.append(qname)
+                m_refs, m_attrs, m_imports = set(), set(), []
+                _collect_expr_and_stmts(
+                    [member],
+                    refs=m_refs,
+                    attr_refs=m_attrs,
+                    imports=m_imports,
+                    skip_nested_defs=False,
+                    skip_type_checking=True,
+                )
+                is_fix, autouse, fix_name, m_usefix = _fixture_info(member.decorator_list)
+                params = list(_param_names(member, is_method=True))
+                params.extend(combined_usefix)
+                params.extend(m_usefix)
+                _register_def(
+                    defs,
+                    qname,
+                    _NodeSummary(
+                        kind="method",
+                        ast_sha256=_ast_hash(member),
+                        refs=tuple(sorted(m_refs)),
+                        attr_refs=tuple(sorted(m_attrs)),
+                        local_imports=_dedupe_imports(m_imports),
+                        fixture_params=tuple(dict.fromkeys(params)),
+                        is_fixture=is_fix,
+                        autouse=autouse,
+                        fixture_name=fix_name or (member.name if is_fix else None),
+                    ),
+                )
+            elif isinstance(member, ast.ClassDef):
+                _register_class(member, prefix=cls_qname, parent_usefix=combined_usefix)
+        classes[cls_qname] = tuple(methods)
+        _register_def(
+            defs,
+            cls_qname,
+            _NodeSummary(
+                kind="class",
+                ast_sha256=_ast_hash(cls_stmt),
+                refs=tuple(sorted(cls_refs)),
+                attr_refs=tuple(sorted(cls_attrs)),
+                local_imports=_dedupe_imports(cls_imports),
+                fixture_params=tuple(dict.fromkeys(combined_usefix)),
+                is_fixture=False,
+                autouse=False,
+                fixture_name=None,
+                methods=tuple(methods),
+            ),
+        )
+
+    mod_usefixtures = []
+    for stmt in top_stmts:
+        assigned = _assigned_top_names(stmt)
+        if isinstance(stmt, (ast.Assign, ast.AnnAssign)) and stmt.value is not None:
+            if "__all__" in assigned:
+                vals = _literal_strings(stmt.value)
+                if vals is not None:
+                    all_exports = tuple(vals)
+            if "pytest_plugins" in assigned:
+                vals = _literal_strings(stmt.value)
+                if vals is not None:
+                    pytest_plugins.extend(vals)
+            if "pytestmark" in assigned:
+                for sub in ast.walk(stmt.value):
+                    if isinstance(sub, ast.Call) and markers.dotted(sub.func) == (
+                        "pytest.mark.usefixtures"
+                    ):
+                        for arg in sub.args:
+                            if isinstance(arg, ast.Constant) and type(arg.value) is str:
+                                mod_usefixtures.append(arg.value)
+            for name in assigned:
+                assign_refs, assign_attrs, assign_imports = set(), set(), []
+                _collect_expr_and_stmts(
+                    [stmt.value],
+                    refs=assign_refs,
+                    attr_refs=assign_attrs,
+                    imports=assign_imports,
+                    skip_nested_defs=False,
+                    skip_type_checking=True,
+                )
+                _register_def(
+                    defs,
+                    name,
+                    _NodeSummary(
+                        kind="assign",
+                        ast_sha256=_ast_hash(stmt),
+                        refs=tuple(sorted(assign_refs)),
+                        attr_refs=tuple(sorted(assign_attrs)),
+                        local_imports=_dedupe_imports(assign_imports),
+                        fixture_params=(),
+                        is_fixture=False,
+                        autouse=False,
+                        fixture_name=None,
+                    ),
+                )
+            continue
+
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            fn_refs, fn_attrs, fn_imports = set(), set(), []
+            _collect_expr_and_stmts(
+                [stmt],
+                refs=fn_refs,
+                attr_refs=fn_attrs,
+                imports=fn_imports,
+                skip_nested_defs=False,
+                skip_type_checking=True,
+            )
+            is_fix, autouse, fix_name, usefix = _fixture_info(stmt.decorator_list)
+            params = list(_param_names(stmt, is_method=False))
+            params.extend(usefix)
+            _register_def(
+                defs,
+                stmt.name,
+                _NodeSummary(
+                    kind="function",
+                    ast_sha256=_ast_hash(stmt),
+                    refs=tuple(sorted(fn_refs)),
+                    attr_refs=tuple(sorted(fn_attrs)),
+                    local_imports=_dedupe_imports(fn_imports),
+                    fixture_params=tuple(dict.fromkeys(params)),
+                    is_fixture=is_fix,
+                    autouse=autouse,
+                    fixture_name=fix_name or (stmt.name if is_fix else None),
+                ),
+            )
+            continue
+
+        if isinstance(stmt, ast.ClassDef):
+            _register_class(stmt)
+
+    defs[MODULE_NODE] = _NodeSummary(
+        kind="module",
+        ast_sha256=_ast_hash(tree),
+        refs=tuple(sorted(mod_refs)),
+        attr_refs=tuple(sorted(mod_attr_refs)),
+        local_imports=(),
+        fixture_params=tuple(dict.fromkeys(mod_usefixtures)),
+        is_fixture=False,
+        autouse=False,
+        fixture_name=None,
+    )
+
+    return (
+        _FileSummary(
+            sha256=sha256,
+            top_imports=_dedupe_imports(top_imports),
+            all_exports=all_exports,
+            pytest_plugins=tuple(dict.fromkeys(pytest_plugins)),
+            defs=defs,
+            classes=classes,
+        ),
+        node_count,
+    )
+
+
+def _summary_to_json(summary: _FileSummary) -> dict:
+    return {
+        "version": CACHE_VERSION,
+        "sha256": summary.sha256,
+        "top_imports": list(summary.top_imports),
+        "all_exports": None if summary.all_exports is None else list(summary.all_exports),
+        "pytest_plugins": list(summary.pytest_plugins),
+        "classes": {k: list(v) for k, v in summary.classes.items()},
+        "defs": {
+            name: {
+                "kind": node.kind,
+                "ast_sha256": node.ast_sha256,
+                "refs": list(node.refs),
+                "attr_refs": [list(c) for c in node.attr_refs],
+                "local_imports": list(node.local_imports),
+                "fixture_params": list(node.fixture_params),
+                "is_fixture": node.is_fixture,
+                "autouse": node.autouse,
+                "fixture_name": node.fixture_name,
+                "methods": list(node.methods),
+            }
+            for name, node in summary.defs.items()
+        },
+    }
+
+
+def _valid_import_list(items) -> tuple[dict, ...] | None:
+    if type(items) is not list:
+        return None
+    validated = []
+    for entry in items:
+        if type(entry) is not dict:
+            return None
+        kind = entry.get("kind")
+        if kind not in ("import", "from"):
+            return None
+        if type(entry.get("module")) is not str or type(entry.get("level")) is not int:
+            return None
+        asname = entry.get("asname")
+        if asname is not None and type(asname) is not str:
+            return None
+        if kind == "from" and type(entry.get("name")) is not str:
+            return None
+        if "explicit_alias" in entry and type(entry["explicit_alias"]) is not bool:
+            return None
+        validated.append(entry)
+    return tuple(validated)
+
+
+def _valid_str_list(items) -> tuple[str, ...] | None:
+    if type(items) is not list or any(type(x) is not str for x in items):
+        return None
+    return tuple(items)
+
+
+def _summary_from_json(data: dict, expected_sha: str) -> _FileSummary | None:
+    if (
+        type(data) is not dict
+        or data.get("version") != CACHE_VERSION
+        or data.get("sha256") != expected_sha
+        or type(data.get("defs")) is not dict
+    ):
+        return None
+    top_imports = _valid_import_list(data.get("top_imports"))
+    if top_imports is None:
+        return None
+    raw_all = data.get("all_exports")
+    if raw_all is None:
+        all_exports = None
+    else:
+        all_exports = _valid_str_list(raw_all)
+        if all_exports is None:
+            return None
+    pytest_plugins = _valid_str_list(data.get("pytest_plugins", []))
+    if pytest_plugins is None:
+        return None
+    raw_classes = data.get("classes", {})
+    if type(raw_classes) is not dict:
+        return None
+    classes = {}
+    for k, v in raw_classes.items():
+        if type(k) is not str:
+            return None
+        vals = _valid_str_list(v)
+        if vals is None:
+            return None
+        classes[k] = vals
+    defs = {}
+    for name, row in data["defs"].items():
+        if type(name) is not str or type(row) is not dict:
+            return None
+        if (
+            row.get("kind") not in ("module", "function", "class", "method", "assign")
+            or type(row.get("ast_sha256")) is not str
+            or type(row.get("is_fixture")) is not bool
+            or type(row.get("autouse")) is not bool
+            or (row.get("fixture_name") is not None and type(row.get("fixture_name")) is not str)
+        ):
+            return None
+        refs = _valid_str_list(row.get("refs"))
+        fixture_params = _valid_str_list(row.get("fixture_params"))
+        methods = _valid_str_list(row.get("methods", []))
+        local_imports = _valid_import_list(row.get("local_imports"))
+        raw_attrs = row.get("attr_refs")
+        if (
+            refs is None
+            or fixture_params is None
+            or methods is None
+            or local_imports is None
+            or type(raw_attrs) is not list
+        ):
+            return None
+        attr_refs = []
+        for chain in raw_attrs:
+            c = _valid_str_list(chain)
+            if c is None or not c:
+                return None
+            attr_refs.append(c)
+        defs[name] = _NodeSummary(
+            kind=row["kind"],
+            ast_sha256=row["ast_sha256"],
+            refs=refs,
+            attr_refs=tuple(attr_refs),
+            local_imports=local_imports,
+            fixture_params=fixture_params,
+            is_fixture=row["is_fixture"],
+            autouse=row["autouse"],
+            fixture_name=row["fixture_name"],
+            methods=methods,
+        )
+    if MODULE_NODE not in defs:
+        return None
+    return _FileSummary(
+        sha256=expected_sha,
+        top_imports=top_imports,
+        all_exports=all_exports,
+        pytest_plugins=pytest_plugins,
+        defs=defs,
+        classes=classes,
+    )
+
+
+def _default_python_roots(root: Path, suites, excluded: set[str]) -> tuple[str, ...]:
+    roots: list[str] = []
+
+    def add(candidate: str):
+        norm = "." if candidate in ("", ".") else relative(candidate)
+        if norm != ".":
+            if excluded_namespace(root, norm, excluded) or _has_symlink_component(root, norm):
+                return
+            target = root / norm
+            if not target.is_dir():
+                return
+            try:
+                if not target.resolve().is_relative_to(root):
+                    return
+            except OSError:
+                return
+        if norm not in roots:
+            roots.append(norm)
+
+    for suite in suites:
+        ini = suite.ini_options or {}
+        pypath = ini.get("pythonpath", [])
+        if isinstance(pypath, str):
+            pypath = pypath.split()
+        if isinstance(pypath, list):
+            for entry in pypath:
+                if type(entry) is str and entry:
+                    joined = (
+                        entry if suite.root == "." else PurePosixPath(suite.root, entry).as_posix()
+                    )
+                    try:
+                        add(joined)
+                    except DeclarationError:
+                        pass
+        if suite.root != ".":
+            add(suite.root)
+    if (root / "src").is_dir():
+        add("src")
+    add(".")
+    return tuple(roots)
+
+
+def parse_config(
+    root: Path,
+    raw_spec,
+    *,
+    bundles,
+    distributions,
+    tool_definitions,
+    suites,
+    excluded: set[str],
+) -> DepGraphConfig | None:
+    """Validate optional [tool.pytest_telescope.dependency_graph] configuration."""
+    if raw_spec is None:
+        return None
+    spec = mapping(
+        raw_spec,
+        "dependency_graph",
+        {
+            "enabled",
+            "default_scoped",
+            "python_roots",
+            "include_conftest",
+            "cache",
+            "edges",
+            "overrides",
+        },
+    )
+    enabled = spec.get("enabled", False)
+    if type(enabled) is not bool:
+        raise DeclarationError("dependency_graph.enabled must be a boolean")
+    if not enabled:
+        return None
+
+    default_scoped = spec.get("default_scoped", True)
+    if type(default_scoped) is not bool:
+        raise DeclarationError("dependency_graph.default_scoped must be a boolean")
+    include_conftest = spec.get("include_conftest", True)
+    if type(include_conftest) is not bool:
+        raise DeclarationError("dependency_graph.include_conftest must be a boolean")
+    cache = spec.get("cache", True)
+    if type(cache) is not bool:
+        raise DeclarationError("dependency_graph.cache must be a boolean")
+
+    if "python_roots" in spec:
+        raw_roots = sequence(spec["python_roots"], "dependency_graph.python_roots")
+        if len(raw_roots) > MAX_PYTHON_ROOTS:
+            raise DeclarationError(
+                f"dependency_graph.python_roots allows at most {MAX_PYTHON_ROOTS} entries"
+            )
+        python_roots = []
+        for entry in raw_roots:
+            norm = "." if entry == "." else relative(entry)
+            target = root if norm == "." else root / norm
+            if norm != ".":
+                if excluded_namespace(root, norm, excluded):
+                    raise DeclarationError(
+                        f"dependency_graph.python_roots cannot expose excluded namespaces: {entry}"
+                    )
+                if _has_symlink_component(root, norm):
+                    raise DeclarationError(
+                        f"dependency_graph.python_roots cannot contain symlinks: {entry}"
+                    )
+            if not target.is_dir() or not target.resolve().is_relative_to(root):
+                raise DeclarationError(
+                    f"dependency_graph.python_roots requires existing project directories: {entry}"
+                )
+            if norm not in python_roots:
+                python_roots.append(norm)
+        python_roots_tuple = tuple(python_roots)
+    else:
+        python_roots_tuple = _default_python_roots(root, suites, excluded)
+
+    def _validate_edge_target(tgt: str, label: str):
+        if "::" in tgt:
+            f_part, _ = parse_node_ref(tgt, label)
+            if excluded_namespace(root, f_part, excluded):
+                raise DeclarationError(f"{label} cannot expose excluded namespaces: {tgt}")
+        else:
+            norm = relative(tgt)
+            if excluded_namespace(root, norm, excluded):
+                raise DeclarationError(f"{label} cannot expose excluded namespaces: {tgt}")
+
+    raw_edges = mapping(spec.get("edges", {}), "dependency_graph.edges")
+    if len(raw_edges) > MAX_EDGES:
+        raise DeclarationError(f"dependency_graph.edges allows at most {MAX_EDGES} entries")
+    edges: dict[tuple[str, str], tuple[str, ...]] = {}
+    for src_text, targets in raw_edges.items():
+        node_key = parse_node_ref(src_text, "dependency_graph.edges key")
+        if excluded_namespace(root, node_key[0], excluded):
+            raise DeclarationError(
+                f"dependency_graph.edges key cannot expose excluded namespaces: {src_text}"
+            )
+        target_list = sequence(targets, f"dependency_graph.edges[{src_text}]")
+        if len(target_list) > MAX_EDGE_TARGETS:
+            raise DeclarationError(
+                f"dependency_graph.edges[{src_text}] exceeds {MAX_EDGE_TARGETS} targets"
+            )
+        for tgt in target_list:
+            _validate_edge_target(tgt, f"dependency_graph.edges[{src_text}]")
+        edges[node_key] = tuple(target_list)
+
+    raw_overrides = mapping(spec.get("overrides", {}), "dependency_graph.overrides")
+    if len(raw_overrides) > MAX_OVERRIDES:
+        raise DeclarationError(f"dependency_graph.overrides allows at most {MAX_OVERRIDES} entries")
+    overrides: dict[tuple[str, str | None], OverrideSpec] = {}
+    for target_text, raw_item in raw_overrides.items():
+        file_part, def_part = parse_node_ref(
+            target_text,
+            "dependency_graph.overrides key",
+            allow_file_only=True,
+            allow_module=False,
+        )
+        if excluded_namespace(root, file_part, excluded):
+            raise DeclarationError(
+                f"dependency_graph.overrides key cannot expose excluded namespaces: {target_text}"
+            )
+        item = mapping(
+            raw_item,
+            f"dependency_graph.overrides[{target_text}]",
+            {
+                "telescoped",
+                "discover",
+                "inputs",
+                "edges",
+                "bundles",
+                "distributions",
+                "env",
+                "tools",
+                "absent",
+                "cache",
+            },
+        )
+        telescoped = item.get("telescoped")
+        if telescoped is not None and type(telescoped) is not bool:
+            raise DeclarationError("dependency_graph override telescoped must be a boolean")
+        discover = item.get("discover")
+        if discover is not None and type(discover) is not bool:
+            raise DeclarationError("dependency_graph override discover must be a boolean")
+        item_cache = item.get("cache")
+        if item_cache is not None and type(item_cache) is not bool:
+            raise DeclarationError("dependency_graph override cache must be a boolean")
+
+        ov_inputs = tuple(
+            sequence(item.get("inputs", []), f"dependency_graph.overrides[{target_text}].inputs")
+        )
+        ov_edges = tuple(
+            sequence(item.get("edges", []), f"dependency_graph.overrides[{target_text}].edges")
+        )
+        for tgt in ov_edges:
+            _validate_edge_target(tgt, f"dependency_graph.overrides[{target_text}].edges")
+        ov_bundles = tuple(
+            sequence(item.get("bundles", []), f"dependency_graph.overrides[{target_text}].bundles")
+        )
+        for name in ov_bundles:
+            if name not in bundles:
+                raise DeclarationError("unknown dependency bundle")
+        ov_dists = tuple(
+            sequence(
+                item.get("distributions", []),
+                f"dependency_graph.overrides[{target_text}].distributions",
+            )
+        )
+        if set(ov_dists) - set(distributions):
+            raise DeclarationError("unknown local distribution")
+        ov_tools = tuple(
+            sequence(item.get("tools", []), f"dependency_graph.overrides[{target_text}].tools")
+        )
+        if set(ov_tools) - set(tool_definitions):
+            raise DeclarationError("unknown frozen tool")
+        ov_env = tuple(environment_names(item.get("env", [])))
+        ov_absent = tuple(
+            sequence(item.get("absent", []), f"dependency_graph.overrides[{target_text}].absent")
+        )
+
+        if telescoped is False and any(
+            (ov_inputs, ov_edges, ov_bundles, ov_dists, ov_tools, ov_env, ov_absent)
+        ):
+            raise DeclarationError(
+                "dependency_graph override with telescoped = false cannot also declare scope fields"
+            )
+
+        overrides[(file_part, def_part)] = OverrideSpec(
+            target=target_text,
+            telescoped=telescoped,
+            discover=discover,
+            inputs=ov_inputs,
+            edges=ov_edges,
+            bundles=ov_bundles,
+            distributions=ov_dists,
+            env=ov_env,
+            tools=ov_tools,
+            absent=ov_absent,
+            cache=item_cache,
+        )
+
+    return DepGraphConfig(
+        enabled=True,
+        default_scoped=default_scoped,
+        python_roots=python_roots_tuple,
+        include_conftest=include_conftest,
+        cache=cache,
+        edges=edges,
+        overrides=overrides,
+    )
+
+
+class DependencyGraph:
+    """Lazy, content-addressed module-level definition dependency graph."""
+
+    def __init__(
+        self,
+        root: Path,
+        config: DepGraphConfig,
+        *,
+        cache_dir: Path | None,
+        excluded: set[str],
+        budget: list[int],
+        max_visits: int,
+        expanded_fn,
+        bundles: dict,
+        distributions: dict,
+        use_cache: bool = True,
+    ):
+        self.root = root
+        self.config = config
+        self.cache_dir = (
+            cache_dir / "dep_graph" if (cache_dir and config.cache and use_cache) else None
+        )
+        self.excluded = excluded
+        self.budget = budget
+        self.max_visits = max_visits
+        self._expanded = expanded_fn
+        self._bundles = bundles
+        self._distributions = distributions
+        self._summaries: dict[str, _FileSummary] = {}
+        self._module_index: dict[str, str] = {}
+        self._file_to_module: dict[str, tuple[str, bool]] = {}
+        self._owner_maps: dict[str, dict[str, str]] = {}
+        self._override_by_owner: dict[str, dict[str, tuple[int, OverrideSpec]]] = {}
+        self._closure_cache: dict[tuple[str, tuple[str, ...]], tuple[tuple[str, ...], dict]] = {}
+        self._total_source = 0
+        self._total_nodes = 0
+        self.cache_hits = 0
+        self.cache_misses = 0
+        for (ov_file, ov_def), ov in config.overrides.items():
+            if ov_def is not None:
+                parts = ov_def.split(".")
+                self._override_by_owner.setdefault(ov_file, {})[owner_identity(ov_file, parts)] = (
+                    len(parts),
+                    ov,
+                )
+        self._build_module_index()
+
+    def _build_module_index(self):
+        """Index project Python modules under configured python_roots without parsing them."""
+        excluded_memo = {}
+        for py_root in self.config.python_roots:
+            base = self.root if py_root == "." else self.root / py_root
+            if not base.is_dir():
+                continue
+            entries = walk_bounded(
+                self.root,
+                base,
+                excluded=self.excluded,
+                budget=self.budget,
+                max_visits=self.max_visits,
+            )
+            for candidate in entries:
+                if candidate.is_dir() or candidate.suffix != ".py":
+                    continue
+                rel = candidate.relative_to(self.root).as_posix()
+                if excluded_namespace(self.root, rel, self.excluded, excluded_memo):
+                    continue
+                if _follow_safe_symlink_chain(self.root, rel, self.excluded) is None:
+                    continue
+                sub = candidate.relative_to(base)
+                parts = list(sub.parts)
+                is_pkg = parts[-1] == "__init__.py"
+                if is_pkg:
+                    mod_parts = parts[:-1]
+                else:
+                    mod_parts = [*parts[:-1], sub.stem]
+                if not mod_parts or not all(p.isidentifier() for p in mod_parts):
+                    continue
+                mod_name = ".".join(mod_parts)
+                if mod_name not in self._module_index:
+                    self._module_index[mod_name] = rel
+                if rel not in self._file_to_module:
+                    self._file_to_module[rel] = (mod_name, is_pkg)
+
+    def _cache_path(self, sha256: str) -> Path | None:
+        if self.cache_dir is None:
+            return None
+        return self.cache_dir / sha256[:2] / f"{sha256}.json"
+
+    def summary(self, filename: str) -> _FileSummary | None:
+        if filename in self._summaries:
+            return self._summaries[filename]
+        chain = _follow_safe_symlink_chain(self.root, filename, self.excluded)
+        if chain is None:
+            return None
+        read_name = chain[-1]
+        try:
+            content, _ = regular_bytes(
+                self.root, read_name, markers.MAX_SOURCE, oversize=markers.oversize_message()
+            )
+        except OSError:
+            return None
+        self._total_source += len(content)
+        if self._total_source > markers.MAX_TOTAL_SOURCE:
+            raise DeclarationError(
+                "Python source for dependency graph exceeds the "
+                f"{markers.size_text(markers.MAX_TOTAL_SOURCE)} total budget"
+            )
+        sha = hashlib.sha256(content).hexdigest()
+        cached_path = self._cache_path(sha)
+        if cached_path is not None and cached_path.is_file():
+            try:
+                with open(cached_path, "rb") as handle:
+                    raw_bytes = handle.read(MAX_CACHE_BYTES + 1)
+                if len(raw_bytes) <= MAX_CACHE_BYTES:
+                    raw = json.loads(raw_bytes.decode("utf-8"))
+                    parsed = _summary_from_json(raw, sha)
+                    if parsed is not None:
+                        self.cache_hits += 1
+                        self._summaries[filename] = parsed
+                        return parsed
+            except (OSError, UnicodeError, ValueError, RecursionError, TypeError):
+                pass
+        parsed, node_count = extract_file_summary(content, sha)
+        self._total_nodes += node_count
+        if self._total_nodes > markers.MAX_TOTAL_NODES:
+            raise DeclarationError(
+                "Python syntax for dependency graph exceeds the total budget of "
+                f"{markers.MAX_TOTAL_NODES:,} AST nodes"
+            )
+        self.cache_misses += 1
+        self._summaries[filename] = parsed
+        if cached_path is not None:
+            try:
+                cached_path.parent.mkdir(parents=True, exist_ok=True)
+                fd, tmp_name = tempfile.mkstemp(
+                    dir=cached_path.parent, prefix=".tmp-dep-", suffix=".json"
+                )
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                        json.dump(
+                            _summary_to_json(parsed), handle, sort_keys=True, separators=(",", ":")
+                        )
+                    os.replace(tmp_name, cached_path)
+                except OSError:
+                    try:
+                        os.unlink(tmp_name)
+                    except OSError:
+                        pass
+            except OSError:
+                pass
+        return parsed
+
+    def _package_of(self, filename: str) -> str:
+        info = self._file_to_module.get(filename)
+        if info is not None:
+            mod_name, is_pkg = info
+            if is_pkg:
+                return mod_name
+            return mod_name.rpartition(".")[0]
+        parts = PurePosixPath(filename).parts
+        if len(parts) <= 1:
+            return ""
+        parent_parts = list(parts[:-1])
+        pkg = []
+        for idx in range(len(parent_parts), 0, -1):
+            candidate = PurePosixPath(*parent_parts[:idx], "__init__.py").as_posix()
+            if _follow_safe_symlink_chain(self.root, candidate, self.excluded) is not None:
+                pkg.append(parent_parts[idx - 1])
+            else:
+                break
+        pkg.reverse()
+        return ".".join(pkg)
+
+    def _resolve_import_module_name(self, importing_file: str, module: str, level: int) -> str:
+        if level == 0:
+            return module
+        pkg = self._package_of(importing_file)
+        if not pkg:
+            return ""
+        parts = pkg.split(".")
+        up = level - 1
+        if up > len(parts):
+            return ""
+        base_parts = parts[: len(parts) - up] if up else parts
+        if module:
+            return ".".join([*base_parts, module])
+        return ".".join(base_parts)
+
+    def _resolve_module_file(
+        self, mod_name: str, *, importing_file: str | None = None
+    ) -> str | None:
+        if not mod_name:
+            return None
+        hit = self._module_index.get(mod_name)
+        if hit is not None:
+            return hit
+        # Sibling fallback for non-package test directories (matches pytest prepend mode).
+        if importing_file is not None and "." not in mod_name and mod_name.isidentifier():
+            parent = PurePosixPath(importing_file).parent
+            if parent.as_posix() != ".":
+                init_file = (parent / "__init__.py").as_posix()
+                if not (self.root / init_file).is_file():
+                    for cand in (
+                        (parent / f"{mod_name}.py").as_posix(),
+                        (parent / mod_name / "__init__.py").as_posix(),
+                    ):
+                        if _follow_safe_symlink_chain(self.root, cand, self.excluded) is not None:
+                            return cand
+        return None
+
+    def _package_init_files(self, mod_name: str) -> list[str]:
+        """Return every ancestor package __init__.py file for mod_name."""
+        files = []
+        parts = mod_name.split(".")
+        for depth in range(1, len(parts)):
+            prefix = ".".join(parts[:depth])
+            target = self._module_index.get(prefix)
+            if target is not None and (target.endswith("/__init__.py") or target == "__init__.py"):
+                files.append(target)
+        return files
+
+    def _ancestor_conftests(self, filename: str) -> list[str]:
+        if not self.config.include_conftest:
+            return []
+        found = []
+        for parent in (self.root / filename).parents:
+            if not parent.is_relative_to(self.root):
+                break
+            conftest = parent / "conftest.py"
+            if conftest.exists():
+                rel = conftest.relative_to(self.root).as_posix()
+                if _follow_safe_symlink_chain(self.root, rel, self.excluded) is not None:
+                    found.append(rel)
+        found.reverse()
+        return found
+
+    def _resolve_symbol(
+        self, target_file: str, symbol: str, *, _hops: int = 0
+    ) -> list[tuple[str, str]]:
+        """Resolve symbol inside target_file, following re-exports and submodules."""
+        if _hops > MAX_REEXPORT_HOPS:
+            return [(target_file, MODULE_NODE)]
+        summ = self.summary(target_file)
+        if summ is None:
+            return []
+        results: list[tuple[str, str]] = [(target_file, MODULE_NODE)]
+        if symbol in summ.defs:
+            results.append((target_file, symbol))
+            return results
+        info = self._file_to_module.get(target_file)
+        if info is not None and info[1]:
+            sub_mod = f"{info[0]}.{symbol}"
+            sub_file = self._resolve_module_file(sub_mod)
+            if sub_file is not None:
+                results.append((sub_file, MODULE_NODE))
+        for imp in summ.top_imports:
+            if imp["asname"] == symbol:
+                if imp["kind"] == "from" and imp["name"] != "*":
+                    full = self._resolve_import_module_name(
+                        target_file, imp["module"], imp["level"]
+                    )
+                    mod_file = self._resolve_module_file(full, importing_file=target_file)
+                    if mod_file is not None:
+                        results.extend(self._resolve_symbol(mod_file, imp["name"], _hops=_hops + 1))
+                    elif full:
+                        sub_file = self._resolve_module_file(
+                            f"{full}.{imp['name']}", importing_file=target_file
+                        )
+                        if sub_file is not None:
+                            results.append((sub_file, MODULE_NODE))
+                elif imp["kind"] == "import":
+                    mod_file = self._resolve_module_file(imp["module"], importing_file=target_file)
+                    if mod_file is not None:
+                        results.append((mod_file, MODULE_NODE))
+                return results
+        if len(results) > 1:
+            return results
+        for imp in summ.top_imports:
+            if imp["kind"] == "from" and imp["name"] == "*":
+                full = self._resolve_import_module_name(target_file, imp["module"], imp["level"])
+                mod_file = self._resolve_module_file(full, importing_file=target_file)
+                if mod_file is not None:
+                    sub_summ = self.summary(mod_file)
+                    if sub_summ is not None and (
+                        symbol in sub_summ.defs
+                        or (sub_summ.all_exports is not None and symbol in sub_summ.all_exports)
+                    ):
+                        results.extend(self._resolve_symbol(mod_file, symbol, _hops=_hops + 1))
+        return results
+
+    def _import_edges_and_bindings(self, filename: str, imports: tuple[dict, ...]):
+        """Return (immediate_node_edges, symbol_bindings, module_bindings) for a set of imports."""
+        edges: list[tuple[str, str]] = []
+        sym_bindings: dict[str, list[tuple[str, str]]] = {}
+        mod_bindings: dict[str, str] = {}
+
+        for imp in imports:
+            if imp["kind"] == "import":
+                mod_name = imp["module"]
+                for init_file in self._package_init_files(mod_name):
+                    edges.append((init_file, MODULE_NODE))
+                mod_file = self._resolve_module_file(mod_name, importing_file=filename)
+                if mod_file is not None:
+                    edges.append((mod_file, MODULE_NODE))
+                asname = imp.get("asname")
+                explicit_alias = bool(imp.get("explicit_alias", False))
+                if asname:
+                    if not explicit_alias and "." in mod_name:
+                        mod_bindings[asname] = asname
+                        top_file = self._resolve_module_file(asname, importing_file=filename)
+                        if top_file is not None:
+                            edges.append((top_file, MODULE_NODE))
+                    else:
+                        mod_bindings[asname] = mod_name
+            else:
+                full = self._resolve_import_module_name(filename, imp["module"], imp["level"])
+                name = imp["name"]
+                asname = imp["asname"]
+                if full:
+                    for init_file in self._package_init_files(full):
+                        edges.append((init_file, MODULE_NODE))
+                mod_file = (
+                    self._resolve_module_file(full, importing_file=filename) if full else None
+                )
+                if mod_file is not None:
+                    edges.append((mod_file, MODULE_NODE))
+                if name == "*":
+                    if mod_file is not None:
+                        sub_summ = self.summary(mod_file)
+                        if sub_summ is not None:
+                            exported = (
+                                sub_summ.all_exports
+                                if sub_summ.all_exports is not None
+                                else tuple(
+                                    k
+                                    for k in sub_summ.defs
+                                    if k != MODULE_NODE and "." not in k and not k.startswith("_")
+                                )
+                            )
+                            for sym in exported:
+                                resolved = self._resolve_symbol(mod_file, sym)
+                                edges.extend(resolved)
+                                sym_bindings[sym] = resolved
+                else:
+                    sub_mod_name = f"{full}.{name}" if full else name
+                    sub_file = self._resolve_module_file(sub_mod_name, importing_file=filename)
+                    if sub_file is not None:
+                        for init_file in self._package_init_files(sub_mod_name):
+                            edges.append((init_file, MODULE_NODE))
+                        edges.append((sub_file, MODULE_NODE))
+                        mod_bindings[asname] = sub_mod_name
+                    if mod_file is not None:
+                        sym_bindings[asname] = self._resolve_symbol(mod_file, name)
+        return edges, sym_bindings, mod_bindings
+
+    def _fixture_index(
+        self, test_file: str
+    ) -> tuple[dict[str, list[tuple[str, str]]], list[tuple[str, str]], list[str]]:
+        """Build fixture lookup for test_file from ancestor conftests, pytest_plugins, and test_file."""
+        conftests = self._ancestor_conftests(test_file)
+        plugin_files: list[str] = []
+        plugin_seen: set[str] = set()
+
+        def collect_plugins(f: str):
+            s = self.summary(f)
+            if s is None:
+                return
+            for mod_name in s.pytest_plugins:
+                for init_f in self._package_init_files(mod_name):
+                    if init_f not in plugin_seen:
+                        plugin_seen.add(init_f)
+                        plugin_files.append(init_f)
+                pf = self._resolve_module_file(mod_name, importing_file=f)
+                if pf is not None and pf not in plugin_seen:
+                    plugin_seen.add(pf)
+                    plugin_files.append(pf)
+                    collect_plugins(pf)
+
+        for cf in conftests:
+            collect_plugins(cf)
+        collect_plugins(test_file)
+
+        ordered_sources = [*conftests, *plugin_files, test_file]
+        by_name: dict[str, list[tuple[str, str]]] = {}
+        autouse_nodes: list[tuple[str, str]] = []
+        for src in ordered_sources:
+            summ = self.summary(src)
+            if summ is None:
+                continue
+            for def_name, node in summ.defs.items():
+                if node.is_fixture and node.fixture_name:
+                    by_name.setdefault(node.fixture_name, []).append((src, def_name))
+                    if node.autouse:
+                        autouse_nodes.append((src, def_name))
+            # Also register fixtures imported/re-exported into conftest.py / plugin / test_file.
+            for imp in summ.top_imports:
+                if imp["kind"] != "from" or imp["name"] == "*":
+                    continue
+                full = self._resolve_import_module_name(src, imp["module"], imp["level"])
+                mod_file = self._resolve_module_file(full, importing_file=src) if full else None
+                if mod_file is None:
+                    continue
+                for tgt_file, tgt_def in self._resolve_symbol(mod_file, imp["name"]):
+                    if tgt_def == MODULE_NODE:
+                        continue
+                    tgt_summ = self.summary(tgt_file)
+                    if tgt_summ is None:
+                        continue
+                    tgt_node = tgt_summ.defs.get(tgt_def)
+                    if tgt_node is not None and tgt_node.is_fixture:
+                        reg_name = (
+                            tgt_node.fixture_name
+                            if tgt_node.fixture_name and tgt_node.fixture_name != tgt_def
+                            else imp["asname"]
+                        )
+                        if reg_name:
+                            by_name.setdefault(reg_name, []).append((tgt_file, tgt_def))
+                            if tgt_node.autouse:
+                                autouse_nodes.append((tgt_file, tgt_def))
+        return by_name, autouse_nodes, [*conftests, *plugin_files]
+
+    def _neighbors(
+        self,
+        node: tuple[str, str],
+        *,
+        fixture_map: dict[str, list[tuple[str, str]]] | None = None,
+        extra_edges: dict[tuple[str, str], tuple[str, ...]] | None = None,
+    ) -> tuple[list[tuple[str, str]], list[str]]:
+        """Return (python_node_neighbors, raw_non_python_inputs) for one node."""
+        filename, def_name = node
+        summ = self.summary(filename)
+        py_neighbors: list[tuple[str, str]] = []
+        raw_inputs: list[str] = []
+
+        for edge_map in (self.config.edges, extra_edges or {}):
+            for tgt in edge_map.get(node, ()):
+                if "::" in tgt:
+                    tgt_file, tgt_def = parse_node_ref(tgt, "edge")
+                    if _follow_safe_symlink_chain(self.root, tgt_file, self.excluded) is None:
+                        raise DeclarationError(
+                            f"dependency_graph edge target is missing or excluded: {tgt}"
+                        )
+                    py_neighbors.append((tgt_file, tgt_def))
+                elif (
+                    tgt.endswith(".py")
+                    and canonical_path(tgt)
+                    and _follow_safe_symlink_chain(self.root, tgt, self.excluded) is not None
+                ):
+                    py_neighbors.append((tgt, MODULE_NODE))
+                else:
+                    raw_inputs.append(tgt)
+
+        if summ is None:
+            return py_neighbors, raw_inputs
+
+        if def_name != MODULE_NODE:
+            py_neighbors.append((filename, MODULE_NODE))
+
+        node_summ = summ.defs.get(def_name)
+        if node_summ is None:
+            return py_neighbors, raw_inputs
+
+        top_edges, top_syms, top_mods = self._import_edges_and_bindings(filename, summ.top_imports)
+        if def_name == MODULE_NODE:
+            py_neighbors.extend(top_edges)
+
+        loc_syms: dict[str, list[tuple[str, str]]] = {}
+        loc_mods: dict[str, str] = {}
+        if node_summ.local_imports:
+            loc_edges, loc_syms, loc_mods = self._import_edges_and_bindings(
+                filename, node_summ.local_imports
+            )
+            py_neighbors.extend(loc_edges)
+
+        sym_bindings = {**top_syms, **loc_syms}
+        mod_bindings = {**top_mods, **loc_mods}
+
+        if node_summ.kind == "class":
+            for method_qname in node_summ.methods:
+                py_neighbors.append((filename, method_qname))
+
+        if node_summ.kind == "method" and "." in def_name:
+            cls_name = def_name.rsplit(".", 1)[0]
+            cls_methods = summ.classes.get(cls_name, ())
+            for method_qname in cls_methods:
+                m_short = method_qname.rsplit(".", 1)[1]
+                m_summ = summ.defs.get(method_qname)
+                if m_short in _LIFECYCLE_METHODS or (m_summ is not None and m_summ.is_fixture):
+                    py_neighbors.append((filename, method_qname))
+            cls_summ = summ.defs.get(cls_name)
+            if cls_summ is not None:
+                for ref in cls_summ.refs:
+                    if ref in summ.defs and ref != cls_name:
+                        py_neighbors.append((filename, ref))
+                    elif ref in sym_bindings:
+                        py_neighbors.extend(sym_bindings[ref])
+
+        # Local imports shadow module-level definitions; module-level definitions precede top_imports.
+        for ref in node_summ.refs:
+            if ref in loc_syms:
+                py_neighbors.extend(loc_syms[ref])
+            elif ref in loc_mods:
+                mf = self._resolve_module_file(loc_mods[ref], importing_file=filename)
+                if mf is not None:
+                    py_neighbors.append((mf, MODULE_NODE))
+            elif ref in summ.defs and ref != def_name:
+                py_neighbors.append((filename, ref))
+            elif ref in top_syms:
+                py_neighbors.extend(top_syms[ref])
+            elif ref in top_mods:
+                mf = self._resolve_module_file(top_mods[ref], importing_file=filename)
+                if mf is not None:
+                    py_neighbors.append((mf, MODULE_NODE))
+
+        for chain in node_summ.attr_refs:
+            head = chain[0]
+            if head in ("self", "cls") and "." in def_name and len(chain) >= 2:
+                cls_name = def_name.rsplit(".", 1)[0]
+                cand = f"{cls_name}.{chain[1]}"
+                if cand in summ.defs:
+                    py_neighbors.append((filename, cand))
+            elif head in mod_bindings:
+                base_mod = mod_bindings[head]
+                matched = False
+                for split in range(len(chain), 0, -1):
+                    cand_mod = ".".join([base_mod, *chain[1:split]])
+                    cand_file = self._resolve_module_file(cand_mod, importing_file=filename)
+                    if cand_file is not None:
+                        for init_file in self._package_init_files(cand_mod):
+                            py_neighbors.append((init_file, MODULE_NODE))
+                        py_neighbors.append((cand_file, MODULE_NODE))
+                        if split < len(chain):
+                            py_neighbors.extend(self._resolve_symbol(cand_file, chain[split]))
+                        matched = True
+                        break
+                if not matched and len(chain) >= 2:
+                    base_file = self._resolve_module_file(base_mod, importing_file=filename)
+                    if base_file is not None:
+                        py_neighbors.extend(self._resolve_symbol(base_file, chain[1]))
+            elif head in sym_bindings and len(chain) >= 2:
+                for target_file, target_def in sym_bindings[head]:
+                    if target_def == MODULE_NODE:
+                        py_neighbors.extend(self._resolve_symbol(target_file, chain[1]))
+                    else:
+                        py_neighbors.append((target_file, target_def))
+            elif head in summ.defs and len(chain) >= 2:
+                cand = f"{head}.{chain[1]}"
+                if cand in summ.defs:
+                    py_neighbors.append((filename, cand))
+
+        if fixture_map and node_summ.fixture_params:
+            current_cls = def_name.rsplit(".", 1)[0] if "." in def_name else None
+            for fname in node_summ.fixture_params:
+                candidates = fixture_map.get(fname)
+                if not candidates:
+                    continue
+                chosen = None
+                if current_cls is not None:
+                    for cf, cdef in reversed(candidates):
+                        if (cf, cdef) == node:
+                            continue
+                        if cf == filename and cdef.startswith(f"{current_cls}."):
+                            chosen = (cf, cdef)
+                            break
+                if chosen is None:
+                    for cf, cdef in reversed(candidates):
+                        if (cf, cdef) == node:
+                            continue
+                        if "." not in cdef:
+                            chosen = (cf, cdef)
+                            break
+                if chosen is not None:
+                    py_neighbors.append(chosen)
+
+        return py_neighbors, raw_inputs
+
+    def compute_closure(
+        self,
+        test_file: str,
+        start_defs: tuple[str, ...],
+        *,
+        extra_edges: dict[tuple[str, str], tuple[str, ...]] | None = None,
+        record_paths: bool = False,
+    ) -> tuple[tuple[str, ...], dict[str, list[str]]]:
+        """Compute transitive closure for ``(test_file, start_defs)``."""
+        cache_key = (test_file, start_defs)
+        if not record_paths and not extra_edges and cache_key in self._closure_cache:
+            return self._closure_cache[cache_key]
+
+        fixture_map, autouse_nodes, support_files = self._fixture_index(test_file)
+
+        seeds: list[tuple[str, str]] = [(test_file, MODULE_NODE)]
+        for def_name in start_defs:
+            if (test_file, def_name) not in seeds:
+                seeds.append((test_file, def_name))
+        for sf in support_files:
+            if (sf, MODULE_NODE) not in seeds:
+                seeds.append((sf, MODULE_NODE))
+        for an in autouse_nodes:
+            if an not in seeds:
+                seeds.append(an)
+
+        visited: set[tuple[str, str]] = set()
+        parent_of: dict[tuple[str, str], tuple[str, str] | None] = {}
+        queue: deque[tuple[str, str]] = deque()
+        for seed in seeds:
+            if seed not in visited:
+                visited.add(seed)
+                parent_of[seed] = None
+                queue.append(seed)
+
+        files: set[str] = {test_file}
+        file_origin: dict[str, tuple[str, str]] = {test_file: (test_file, MODULE_NODE)}
+        raw_extra_inputs: list[tuple[str, tuple[str, str]]] = []
+
+        while queue:
+            current = queue.popleft()
+            cur_file = current[0]
+            if cur_file not in files:
+                chain = _follow_safe_symlink_chain(self.root, cur_file, self.excluded)
+                if chain is not None:
+                    for link_or_target in chain:
+                        if link_or_target not in files:
+                            files.add(link_or_target)
+                            file_origin[link_or_target] = current
+            neighbors, raw_inputs = self._neighbors(
+                current, fixture_map=fixture_map, extra_edges=extra_edges
+            )
+            for raw_item in raw_inputs:
+                raw_extra_inputs.append((raw_item, current))
+            for nxt in neighbors:
+                if nxt not in visited:
+                    if len(visited) >= MAX_CLOSURE_NODES:
+                        raise DeclarationError(
+                            f"dependency graph closure exceeds {MAX_CLOSURE_NODES} nodes"
+                        )
+                    visited.add(nxt)
+                    parent_of[nxt] = current
+                    queue.append(nxt)
+
+        if raw_extra_inputs:
+            for raw_item, source_node in raw_extra_inputs:
+                for expanded_path in self._expanded([raw_item], "dependency_graph edge"):
+                    if expanded_path not in files:
+                        files.add(expanded_path)
+                        file_origin[expanded_path] = source_node
+
+        if len(files) > MAX_INPUT_PATHS:
+            raise DeclarationError("effective declaration exceeds 100000 paths")
+
+        sorted_files = tuple(sorted(files))
+        provenance: dict[str, list[str]] = {}
+        if record_paths:
+            for rel in sorted_files:
+                node = file_origin.get(rel)
+                chain_nodes = []
+                while node is not None:
+                    chain_nodes.append(f"{node[0]}::{node[1]}")
+                    node = parent_of.get(node)
+                chain_nodes.reverse()
+                provenance[rel] = chain_nodes
+
+        result = (sorted_files, provenance)
+        if not record_paths and not extra_edges:
+            self._closure_cache[cache_key] = result
+        return result
+
+    def _owner_map(self, filename: str) -> dict[str, str]:
+        """Map owner_identity digests for defs/methods in filename back to def_name."""
+        cached = self._owner_maps.get(filename)
+        if cached is not None:
+            return cached
+        mapping_out: dict[str, str] = {}
+        summ = self.summary(filename)
+        if summ is not None:
+            for def_name in summ.defs:
+                if def_name == MODULE_NODE:
+                    continue
+                parts = def_name.split(".")
+                mapping_out[owner_identity(filename, parts)] = def_name
+        self._owner_maps[filename] = mapping_out
+        return mapping_out
+
+    def item_targets(self, filename: str, owners: list[str]) -> tuple[str, ...]:
+        """Identify the most-specific AST definition(s) in filename for a collected item."""
+        owner_map = self._owner_map(filename)
+        matched = [owner_map[digest] for digest in owners if digest in owner_map]
+        if not matched:
+            return (MODULE_NODE,)
+        max_parts = max(len(name.split(".")) for name in matched)
+        deepest = [name for name in matched if len(name.split(".")) == max_parts]
+        return tuple(sorted(set(deepest)))
+
+    def _matched_owner_overrides(
+        self, filename: str, owners: list[str]
+    ) -> list[tuple[int, OverrideSpec]]:
+        ov_map = self._override_by_owner.get(filename, {})
+        matched = [ov_map[digest] for digest in owners if digest in ov_map]
+        matched.sort(key=lambda pair: (pair[0], pair[1].target))
+        return matched
+
+    def item_scope_key(self, filename: str, owners: list[str]) -> tuple:
+        targets = self.item_targets(filename, owners)
+        matched_ovs = tuple(ov.target for _, ov in self._matched_owner_overrides(filename, owners))
+        return (targets, matched_ovs)
+
+    def _override_for(self, filename: str, def_name: str | None) -> OverrideSpec | None:
+        return self.config.overrides.get((filename, def_name))
+
+    def _marker_telescoped(self, rows: list[dict]) -> bool | None:
+        """Resolve explicit telescoped=bool from literal marker rows (most-specific owner wins)."""
+        relevant = [row for row in rows if "telescoped" in row["kwargs"]]
+        if not relevant:
+            return None
+        max_depth = max(len(row["owner"]) for row in relevant)
+        deepest = [
+            row["kwargs"]["telescoped"] for row in relevant if len(row["owner"]) == max_depth
+        ]
+        if len(set(deepest)) > 1:
+            raise DeclarationError("conflicting telescoped values on the same test owner")
+        return deepest[0]
+
+    def file_telescoped_policy(self, filename: str, rows: list[dict]) -> str:
+        """Return 'scoped' (wholly), 'mixed' (some scoped, some ordinary), or 'ordinary'."""
+        mod_rows = [row for row in rows if row["kind"] == "scope" and not row["owner"]]
+        mod_marker_t = self._marker_telescoped(mod_rows)
+        file_ov = self._override_for(filename, None)
+
+        if mod_marker_t is not None:
+            base_scoped = mod_marker_t
+        elif file_ov is not None and file_ov.telescoped is not None:
+            base_scoped = file_ov.telescoped
+        elif any(
+            row["kind"] == "scope"
+            and not row["owner"]
+            and any(
+                k in row["kwargs"] for k in ("inputs", "bundles", "distributions", "env", "tools")
+            )
+            for row in rows
+        ):
+            base_scoped = True
+        else:
+            base_scoped = self.config.default_scoped
+
+        has_opt_out = False
+        has_opt_in = False
+        for row in rows:
+            if row["owner"]:
+                t_val = row["kwargs"].get("telescoped")
+                if t_val is False:
+                    has_opt_out = True
+                elif t_val is True or any(
+                    k in row["kwargs"]
+                    for k in ("inputs", "bundles", "distributions", "env", "tools")
+                ):
+                    has_opt_in = True
+        for (ov_file, ov_def), ov in self.config.overrides.items():
+            if ov_file == filename and ov_def is not None:
+                if ov.telescoped is False:
+                    has_opt_out = True
+                elif ov.telescoped is True:
+                    has_opt_in = True
+
+        if base_scoped:
+            return "mixed" if has_opt_out else "scoped"
+        return "mixed" if has_opt_in else "ordinary"
+
+    def item_is_scoped(self, item: dict, registry_by_id: dict[str, dict]) -> bool:
+        """Determine whether one collected item is scoped (telescoped) or ordinary."""
+        filename = item["file"]
+        rows = [registry_by_id[origin] for origin in item["origins"]]
+
+        # 1. Inner (class/function/param) marker telescoped=bool.
+        inner_rows = [row for row in rows if row["owner"]]
+        inner_marker_t = self._marker_telescoped(inner_rows)
+        if inner_marker_t is not None:
+            return inner_marker_t
+
+        # 2. Per-definition config override telescoped=bool (deepest owner matches worker.py).
+        matched_t = [
+            (depth, ov.telescoped)
+            for depth, ov in self._matched_owner_overrides(filename, item["owners"])
+            if ov.telescoped is not None
+        ]
+        if matched_t:
+            max_d = max(d for d, _ in matched_t)
+            vals = [v for d, v in matched_t if d == max_d]
+            if len(set(vals)) > 1:
+                raise DeclarationError(
+                    f"conflicting dependency_graph telescoped overrides for {filename}"
+                )
+            return vals[0]
+
+        # 3. Inner scoping marker (inputs/bundles/distributions/env/tools).
+        if any(
+            any(k in row["kwargs"] for k in ("inputs", "bundles", "distributions", "env", "tools"))
+            for row in inner_rows
+        ):
+            return True
+
+        # 4. Module-level marker telescoped=bool.
+        mod_rows = [row for row in rows if not row["owner"]]
+        mod_marker_t = self._marker_telescoped(mod_rows)
+        if mod_marker_t is not None:
+            return mod_marker_t
+
+        # 5. File-level config override telescoped=bool.
+        file_ov = self._override_for(filename, None)
+        if file_ov is not None and file_ov.telescoped is not None:
+            return file_ov.telescoped
+
+        # 6. Module-level scoping marker.
+        if any(
+            any(k in row["kwargs"] for k in ("inputs", "bundles", "distributions", "env", "tools"))
+            for row in mod_rows
+        ):
+            return True
+
+        # 7. Repository default_scoped policy.
+        return self.config.default_scoped
+
+    def _apply_override(
+        self,
+        ov: OverrideSpec | None,
+        *,
+        inputs: set[str],
+        absent: set[str],
+        dists: set[str],
+        env: set[str],
+        tools: set[str],
+        cache: bool,
+        extra_edges: dict[tuple[str, str], list[str]],
+        edge_owner: tuple[str, str],
+        provenance: dict[str, list[str]] | None = None,
+    ) -> tuple[bool, bool | None]:
+        if ov is None:
+            return cache, None
+        if ov.inputs:
+            for item_path in self._expanded(list(ov.inputs), f"override {ov.target} inputs"):
+                inputs.add(item_path)
+                if provenance is not None:
+                    provenance.setdefault(item_path, [f"override:{ov.target}"])
+        if ov.absent:
+            absent.update(
+                self._expanded(list(ov.absent), f"override {ov.target} absent", missing=True)
+            )
+        dists.update(ov.distributions)
+        env.update(ov.env)
+        tools.update(ov.tools)
+        for bname in ov.bundles:
+            child = self._bundles[bname]
+            for item_path in child.inputs:
+                inputs.add(item_path)
+                if provenance is not None:
+                    provenance.setdefault(item_path, [f"bundle:{bname}"])
+            absent.update(child.absent)
+            dists.update(child.distributions)
+            env.update(child.env)
+            tools.update(child.tools)
+        if ov.edges:
+            extra_edges.setdefault(edge_owner, []).extend(ov.edges)
+        if ov.cache is not None:
+            cache = cache and ov.cache
+        return cache, ov.discover
+
+    def _expand_non_discovered_edges(
+        self,
+        extra_edges: dict[tuple[str, str], list[str]],
+        inputs: set[str],
+        provenance: dict[str, list[str]] | None = None,
+    ):
+        for owner_node, targets_list in extra_edges.items():
+            for tgt in targets_list:
+                if "::" in tgt:
+                    f, _ = parse_node_ref(tgt, "override edge")
+                    chain = _follow_safe_symlink_chain(self.root, f, self.excluded)
+                    if chain is None:
+                        raise DeclarationError(
+                            f"dependency_graph override edge target is missing or excluded: {tgt}"
+                        )
+                    for item_path in chain:
+                        inputs.add(item_path)
+                        if provenance is not None:
+                            provenance.setdefault(
+                                item_path, [f"{owner_node[0]}::{owner_node[1]}", tgt]
+                            )
+                else:
+                    for item_path in self._expanded([tgt], "override edge"):
+                        inputs.add(item_path)
+                        if provenance is not None:
+                            provenance.setdefault(
+                                item_path, [f"{owner_node[0]}::{owner_node[1]}", tgt]
+                            )
+
+    def needed_tools_for_file(self, filename: str) -> set[str]:
+        found = set()
+        for (ov_file, _), ov in self.config.overrides.items():
+            if ov_file != filename:
+                continue
+            found.update(ov.tools)
+            for bname in ov.bundles:
+                found.update(self._bundles[bname].tools)
+        return found
+
+    def all_declared_env(self) -> set[str]:
+        found = set()
+        for ov in self.config.overrides.values():
+            found.update(ov.env)
+            for bname in ov.bundles:
+                found.update(self._bundles[bname].env)
+        return found
+
+    def resolve_item(
+        self,
+        filename: str,
+        owners: list[str],
+        *,
+        record_paths: bool = False,
+    ) -> tuple[ResolvedScope, dict[str, list[str]]]:
+        """Resolve discovered inputs and override fields for a single collected item."""
+        targets = self.item_targets(filename, owners)
+        inputs: set[str] = {filename}
+        absent: set[str] = set()
+        dists: set[str] = set()
+        env: set[str] = set()
+        tools: set[str] = set()
+        cache = True
+        discover = True
+        extra_edges: dict[tuple[str, str], list[str]] = {}
+        provenance: dict[str, list[str]] | None = (
+            {filename: [f"{filename}::{MODULE_NODE}"]} if record_paths else None
+        )
+
+        file_ov = self._override_for(filename, None)
+        cache, file_discover = self._apply_override(
+            file_ov,
+            inputs=inputs,
+            absent=absent,
+            dists=dists,
+            env=env,
+            tools=tools,
+            cache=cache,
+            extra_edges=extra_edges,
+            edge_owner=(filename, MODULE_NODE),
+            provenance=provenance,
+        )
+        if file_discover is not None:
+            discover = file_discover
+
+        # Apply matched owner overrides in ascending specificity order (class -> subclass -> method).
+        for _, ov in self._matched_owner_overrides(filename, owners):
+            edge_target = (filename, targets[0] if targets else MODULE_NODE)
+            cache, ov_discover = self._apply_override(
+                ov,
+                inputs=inputs,
+                absent=absent,
+                dists=dists,
+                env=env,
+                tools=tools,
+                cache=cache,
+                extra_edges=extra_edges,
+                edge_owner=edge_target,
+                provenance=provenance,
+            )
+            if ov_discover is not None:
+                discover = ov_discover
+
+        if discover:
+            edge_tuples = {k: tuple(v) for k, v in extra_edges.items()}
+            discovered, disc_prov = self.compute_closure(
+                filename, targets, extra_edges=edge_tuples or None, record_paths=record_paths
+            )
+            inputs.update(discovered)
+            if provenance is not None:
+                for rel, chain in disc_prov.items():
+                    provenance[rel] = chain
+        elif extra_edges:
+            self._expand_non_discovered_edges(extra_edges, inputs, provenance=provenance)
+
+        for dname in dists:
+            for item_path in self._distributions[dname].inputs:
+                inputs.add(item_path)
+                if provenance is not None:
+                    provenance.setdefault(item_path, [f"distribution:{dname}"])
+
+        if len(inputs) + len(absent) > MAX_INPUT_PATHS:
+            raise DeclarationError("effective declaration exceeds 100000 paths")
+
+        return (
+            ResolvedScope(
+                inputs=tuple(sorted(inputs)),
+                absent=tuple(sorted(absent)),
+                distributions=tuple(sorted(dists)),
+                env=tuple(sorted(env)),
+                tools=tuple(sorted(tools)),
+                cache=cache,
+            ),
+            provenance or {},
+        )
+
+    def resolve_file_union(
+        self, filename: str, *, record_paths: bool = False
+    ) -> tuple[ResolvedScope, dict[str, list[str]]]:
+        """Union of discovered scopes across all definitions in filename (for collection/pool)."""
+        summ = self.summary(filename)
+        all_defs = (
+            tuple(sorted(k for k in summ.defs if k != MODULE_NODE)) if summ is not None else ()
+        )
+        inputs: set[str] = {filename}
+        absent: set[str] = set()
+        dists: set[str] = set()
+        env: set[str] = set()
+        tools: set[str] = set()
+        cache = True
+        extra_edges: dict[tuple[str, str], list[str]] = {}
+        non_discovered_edges: dict[tuple[str, str], list[str]] = {}
+        provenance: dict[str, list[str]] | None = (
+            {filename: [f"{filename}::{MODULE_NODE}"]} if record_paths else None
+        )
+
+        file_ov = self._override_for(filename, None)
+        cache, file_discover = self._apply_override(
+            file_ov,
+            inputs=inputs,
+            absent=absent,
+            dists=dists,
+            env=env,
+            tools=tools,
+            cache=cache,
+            extra_edges=extra_edges,
+            edge_owner=(filename, MODULE_NODE),
+            provenance=provenance,
+        )
+        if file_discover is False and file_ov is not None and file_ov.edges:
+            non_discovered_edges.setdefault((filename, MODULE_NODE), []).extend(file_ov.edges)
+
+        discover_any = file_discover is not False
+        for (ov_file, ov_def), ov in self.config.overrides.items():
+            if ov_file == filename and ov_def is not None:
+                if ov.telescoped is False:
+                    continue
+                cache, def_discover = self._apply_override(
+                    ov,
+                    inputs=inputs,
+                    absent=absent,
+                    dists=dists,
+                    env=env,
+                    tools=tools,
+                    cache=cache,
+                    extra_edges=extra_edges,
+                    edge_owner=(filename, ov_def),
+                    provenance=provenance,
+                )
+                eff_ov_discover = (
+                    def_discover
+                    if def_discover is not None
+                    else (file_discover if file_discover is not None else True)
+                )
+                if eff_ov_discover:
+                    discover_any = True
+                elif ov.edges:
+                    non_discovered_edges.setdefault((filename, ov_def), []).extend(ov.edges)
+
+        if non_discovered_edges:
+            self._expand_non_discovered_edges(non_discovered_edges, inputs, provenance=provenance)
+
+        if discover_any:
+            # Keep every def whose effective discover policy is True (even if telescoped=False
+            # in config, because an inner literal marker `telescoped=True` can override it,
+            # guaranteeing pool is always a superset of every case_unit).
+            active_defs = []
+            for d in all_defs:
+                parts = d.split(".")
+                eff_discover = file_discover if file_discover is not None else True
+                for depth in range(1, len(parts) + 1):
+                    prefix = ".".join(parts[:depth])
+                    ov = self._override_for(filename, prefix)
+                    if ov is not None and ov.discover is not None:
+                        eff_discover = ov.discover
+                if eff_discover:
+                    active_defs.append(d)
+            if active_defs or file_discover is not False:
+                # Also seed any extra_edges owners (e.g. class overrides) that might not be in active_defs.
+                seeds = list(active_defs) if active_defs else [MODULE_NODE]
+                for _, owner_def in extra_edges:
+                    if owner_def not in seeds:
+                        seeds.append(owner_def)
+                edge_tuples = {k: tuple(v) for k, v in extra_edges.items()}
+                discovered, disc_prov = self.compute_closure(
+                    filename,
+                    tuple(seeds),
+                    extra_edges=edge_tuples or None,
+                    record_paths=record_paths,
+                )
+                inputs.update(discovered)
+                if provenance is not None:
+                    for rel, chain in disc_prov.items():
+                        provenance[rel] = chain
+
+        for dname in dists:
+            for item_path in self._distributions[dname].inputs:
+                inputs.add(item_path)
+                if provenance is not None:
+                    provenance.setdefault(item_path, [f"distribution:{dname}"])
+
+        if len(inputs) + len(absent) > MAX_INPUT_PATHS:
+            raise DeclarationError("effective declaration exceeds 100000 paths")
+
+        return (
+            ResolvedScope(
+                inputs=tuple(sorted(inputs)),
+                absent=tuple(sorted(absent)),
+                distributions=tuple(sorted(dists)),
+                env=tuple(sorted(env)),
+                tools=tuple(sorted(tools)),
+                cache=cache,
+            ),
+            provenance or {},
+        )
+
+    def ordinary_routing_for_files(self, files: list[str]) -> dict:
+        """Compact per-file/owner routing metadata for ordinary_main mixed-file filtering."""
+        file_overrides: dict[str, bool] = {}
+        owner_overrides: dict[str, dict[str, list]] = {}
+        for filename in files:
+            file_ov = self._override_for(filename, None)
+            if file_ov is not None and file_ov.telescoped is not None:
+                file_overrides[filename] = file_ov.telescoped
+            ov_map: dict[str, list] = {}
+            for digest, (depth, ov) in self._override_by_owner.get(filename, {}).items():
+                if ov.telescoped is not None:
+                    ov_map[digest] = [depth, ov.telescoped]
+            if ov_map:
+                owner_overrides[filename] = ov_map
+        return {
+            "default_scoped": self.config.default_scoped,
+            "file_overrides": file_overrides,
+            "owner_overrides": owner_overrides,
+        }
+
+    def explain(self, target: str) -> dict:
+        """Explain discovered dependencies and provenance paths for a file or file::def."""
+        filename, def_name = parse_node_ref(target, "deps target", allow_file_only=True)
+        if _follow_safe_symlink_chain(self.root, filename, self.excluded) is None:
+            raise DeclarationError(
+                f"dependency target file does not exist or is excluded: {filename}"
+            )
+        if def_name is None:
+            summ = self.summary(filename)
+            defs = (
+                tuple(sorted(k for k in summ.defs if k != MODULE_NODE))
+                if summ is not None
+                else (MODULE_NODE,)
+            )
+            scope, provenance = self.resolve_file_union(filename, record_paths=True)
+            return {
+                "target": filename,
+                "defs": list(defs),
+                "inputs": list(scope.inputs),
+                "absent": list(scope.absent),
+                "distributions": list(scope.distributions),
+                "env": list(scope.env),
+                "tools": list(scope.tools),
+                "cache": scope.cache,
+                "provenance": provenance,
+            }
+        parts = def_name.split(".")
+        owners = [owner_identity(filename, [])]
+        for depth in range(1, len(parts) + 1):
+            owners.append(owner_identity(filename, parts[:depth]))
+        scope, provenance = self.resolve_item(filename, owners, record_paths=True)
+        return {
+            "target": f"{filename}::{def_name}",
+            "defs": [def_name],
+            "inputs": list(scope.inputs),
+            "absent": list(scope.absent),
+            "distributions": list(scope.distributions),
+            "env": list(scope.env),
+            "tools": list(scope.tools),
+            "cache": scope.cache,
+            "provenance": provenance,
+        }

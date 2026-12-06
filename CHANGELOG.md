@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Features
+
+- **Cached module-level definition dependency graph.** Added opt-in static dependency
+  discovery under `[tool.pytest_telescope.dependency_graph]` (`enabled`, `default_scoped`,
+  `python_roots`, `include_conftest`, `cache`, `edges`, and `overrides`), literal
+  `pytest.mark.telescope(telescoped=...)` opt-out/opt-in support, and the
+  `pytest-telescope deps` inspection command. Nodes represent `(file, <module>)`,
+  top-level definitions, and class methods; per-file AST summaries are cached by content
+  SHA-256 under `<cache_dir>/dep_graph/`, and transitive closures project to minimal
+  per-test Bubblewrap views with full fail-closed verification.
+
 ### Fixes
 
 - **Eliminate `O(N^2)` sandboxed collection and redundant per-item frozen registry verification.**
