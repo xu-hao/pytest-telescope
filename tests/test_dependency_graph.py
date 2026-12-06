@@ -1371,3 +1371,34 @@ def test_auto_scoped():
     second = controller.run(tmp_path, cache_dir=cache)
     assert second["status"] == "passed", second
     assert second["units"][0]["outcome"] == "reused"
+
+
+def test_sibling_helper_package_relative_import_in_non_package_subdir(tmp_path):
+    """Sibling fallback must not pollute _file_to_module and break relative imports inside helper packages."""
+    _write(
+        tmp_path,
+        "pyproject.toml",
+        """\
+[tool.pytest_telescope]
+test_roots = ["tests"]
+""",
+    )
+    _write(tmp_path, "tests/sub/helper_pkg/__init__.py", "from .util import VALUE\n")
+    _write(tmp_path, "tests/sub/helper_pkg/util.py", "VALUE = 'nested-sibling-ok'\n")
+    _write(
+        tmp_path,
+        "tests/sub/test_sibling_pkg.py",
+        """\
+from pathlib import Path
+import helper_pkg
+
+def test_relative_import_inside_sibling_package():
+    assert helper_pkg.VALUE == "nested-sibling-ok"
+    assert Path("tests/sub/helper_pkg/__init__.py").exists()
+    assert Path("tests/sub/helper_pkg/util.py").exists()
+""",
+    )
+    cache = tmp_path.parent / (tmp_path.name + "-cache")
+    res = controller.run(tmp_path, cache_dir=cache)
+    assert res["status"] == "passed", res
+    assert res["units"][0]["route"] == "scoped"

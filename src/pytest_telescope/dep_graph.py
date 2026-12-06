@@ -1341,12 +1341,10 @@ class DependencyGraph:
             pkg_cand = PurePosixPath(*root_parts, *parts, "__init__.py").as_posix()
             if _follow_safe_symlink_chain(self.root, pkg_cand, self.excluded) is not None:
                 found = pkg_cand
-                self._file_to_module.setdefault(found, (mod_name, True))
                 break
             mod_cand = PurePosixPath(*root_parts, *parts[:-1], f"{parts[-1]}.py").as_posix()
             if _follow_safe_symlink_chain(self.root, mod_cand, self.excluded) is not None:
                 found = mod_cand
-                self._file_to_module.setdefault(found, (mod_name, False))
                 break
 
         # Sibling fallback for non-package test directories (matches pytest prepend mode).
@@ -1354,13 +1352,12 @@ class DependencyGraph:
             parent = PurePosixPath(imp_dir)
             init_file = (parent / "__init__.py").as_posix()
             if not (self.root / init_file).is_file():
-                for cand, is_pkg in (
-                    ((parent / mod_name / "__init__.py").as_posix(), True),
-                    ((parent / f"{mod_name}.py").as_posix(), False),
+                for cand in (
+                    (parent / mod_name / "__init__.py").as_posix(),
+                    (parent / f"{mod_name}.py").as_posix(),
                 ):
                     if _follow_safe_symlink_chain(self.root, cand, self.excluded) is not None:
                         found = cand
-                        self._file_to_module.setdefault(found, (mod_name, is_pkg))
                         break
 
         self._module_cache[cache_key] = found
