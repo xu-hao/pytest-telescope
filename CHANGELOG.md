@@ -1,17 +1,31 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
+
+### Breaking changes
+
+- **Cached module-level definition dependency graph is now enabled by default.**
+  `[tool.pytest_telescope.dependency_graph]` now defaults to `enabled = true` and
+  `default_scoped = true`, so suite tests automatically discover their transitive Python
+  imports and `conftest.py` fixtures and run in Bubblewrap unless opted out.
+  - Opt out individual tests or modules with `@pytest.mark.telescope(telescoped=False)`,
+    `pytestmark = pytest.mark.telescope(telescoped=False)`, or
+    `[tool.pytest_telescope.dependency_graph.overrides."path/to/test.py"] telescoped = false`.
+  - To keep automatic discovery active only for explicitly scoped tests, set
+    `default_scoped = false`. To restore manual-only declaration mode from `0.2.x`, set
+    `[tool.pytest_telescope.dependency_graph] enabled = false`.
 
 ### Features
 
-- **Cached module-level definition dependency graph.** Added opt-in static dependency
+- **Cached module-level definition dependency graph.** Added built-in static dependency
   discovery under `[tool.pytest_telescope.dependency_graph]` (`enabled`, `default_scoped`,
   `python_roots`, `include_conftest`, `cache`, `edges`, and `overrides`), literal
   `pytest.mark.telescope(telescoped=...)` opt-out/opt-in support, and the
   `pytest-telescope deps` inspection command. Nodes represent `(file, <module>)`,
-  top-level definitions, and class methods; per-file AST summaries are cached by content
-  SHA-256 under `<cache_dir>/dep_graph/`, and transitive closures project to minimal
-  per-test Bubblewrap views with full fail-closed verification.
+  top-level definitions, and class methods; module resolution is performed on demand
+  without walking unrelated trees, per-file AST summaries are cached by content SHA-256
+  under `<cache_dir>/dep_graph/` on cache publication, and transitive closures project to
+  minimal per-test Bubblewrap views with full fail-closed verification.
 
 ### Fixes
 

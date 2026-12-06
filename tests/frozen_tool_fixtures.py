@@ -88,7 +88,10 @@ class ToolProject:
         self.configure()
 
     def configure(self, extra=""):
-        text = '[tool.pytest_telescope]\ntest_roots = ["tests"]\n'
+        text = (
+            '[tool.pytest_telescope]\ntest_roots = ["tests"]\n'
+            "[tool.pytest_telescope.dependency_graph]\nenabled = false\n"
+        )
         for name, definition in sorted(self.definitions.items()):
             text += f"\n[tool.pytest_telescope.tools.{name}]\n"
             text += "".join(f"{key} = {json.dumps(value)}\n" for key, value in definition.items())

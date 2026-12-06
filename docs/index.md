@@ -8,20 +8,24 @@ queue that checks many changes, where rerunning unaffected tests wastes time.
 
 pytest-telescope treats each test in one of two ways:
 
-- A *scoped* test declares the project files it reads. It runs in a
+- A *scoped* test (the default) automatically discovers its transitive Python imports and
+  `conftest.py` fixtures through the
+  [cached definition dependency graph](execution-contract.md#cached-definition-dependency-graph),
+  plus any direct non-import files you declare. It runs in a
   [Bubblewrap](https://github.com/containers/bubblewrap) sandbox that shows only those
   project files, read-only, together with the installed Python environment and system
   directories. When it passes, pytest-telescope saves the result. A later run reuses that
-  result instead of running the test again, as long as the declared files, the
-  interpreter and the installed packages are unchanged. These belong to the test's
-  *cache key*, which pytest-telescope checks before it reuses a result.
-- An *ordinary* test declares nothing. It runs every time as plain pytest, with no
-  sandbox and no cache.
+  result instead of running the test again, as long as the resolved files, the interpreter
+  and the installed packages are unchanged. These belong to the test's *cache key*, which
+  pytest-telescope checks before it reuses a result.
+- An *ordinary* test is opted out with `@pytest.mark.telescope(telescoped=False)` or a
+  configuration override (or set `[tool.pytest_telescope.dependency_graph] enabled = false`
+  for gradual opt-in adoption). It runs every time as plain pytest, with no sandbox and no
+  cache.
 
 These two treatments are the scoped and ordinary *routes*. pytest-telescope routes each
 collected test separately, and calls it a *case*: a parametrized test has one case per
-parameter set. You can adopt pytest-telescope gradually: scope one test, then another,
-in any order. Every test you have not scoped keeps running as before.
+parameter set.
 
 ## A minimal example
 
@@ -34,7 +38,8 @@ environment that runs it. `pyproject.toml` tells pytest-telescope where the test
 test_roots = ["tests"]
 ```
 
-`tests/test_colors.py` declares that `test_red` reads `data/red.json`:
+`tests/test_colors.py` declares `data/red.json` for `test_red` (Python imports are
+discovered automatically) and opts `test_note` out to ordinary execution:
 
 ```python
 import json
@@ -48,6 +53,7 @@ def test_red():
     assert json.loads(Path("data/red.json").read_text())["name"] == "red"
 
 
+@pytest.mark.telescope(telescoped=False)
 def test_note():  # ordinary: runs every time, no sandbox, no cache
     assert 1 + 1 == 2
 ```

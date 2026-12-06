@@ -616,6 +616,9 @@ def test_add():
     assert m1.dep_graph is not None
     assert m1.dep_graph.cache_misses >= 3
     assert m1.dep_graph.cache_hits == 0
+    # Unflushed load writes nothing to disk (preserving refusal/no-side-effect guarantees).
+    assert not (cache / "dep_graph").exists()
+    m1.dep_graph.flush_cache()
 
     # Second load hits disk cache for all files.
     m2 = model.load(tmp_path, cache_dir=cache)
@@ -627,6 +630,7 @@ def test_add():
     m3 = model.load(tmp_path, cache_dir=cache)
     assert m3.dep_graph.cache_misses == 1
     assert m3.dep_graph.cache_hits >= 2
+    m3.dep_graph.flush_cache()
 
     # Corrupting cached summaries gracefully falls back to re-parsing.
     cache_files = list((cache / "dep_graph").rglob("*.json"))
@@ -921,6 +925,9 @@ pythonpath = ["."]
 
 [tool.pytest_telescope]
 test_roots = ["tests"]
+
+[tool.pytest_telescope.dependency_graph]
+enabled = false
 """,
     )
     _write(tmp_path, "host_file.txt", "host\n")
@@ -1121,13 +1128,16 @@ inputs = ["pkg/only_edge.py"]
 
 def test_routing_consistency_without_dep_graph_and_for_inherited_and_nested_classes(tmp_path):
     """Worker and controller agree on module opt-out + inner scope, telescoped=True refusal, inherited & nested classes."""
-    # Case A: without dependency_graph, telescoped=True without scope fields is refused.
+    # Case A: with dependency_graph disabled, telescoped=True without scope fields is refused.
     _write(
         tmp_path,
         "pyproject.toml",
         """\
 [tool.pytest_telescope]
 test_roots = ["tests"]
+
+[tool.pytest_telescope.dependency_graph]
+enabled = false
 """,
     )
     _write(
@@ -1318,4 +1328,77 @@ def test_all_edges(plugin_fx, imported_fx, client):
     res = controller.run(tmp_path, cache_dir=cache)
     assert res["status"] == "passed", res
     assert len(res["units"]) == 1
+    assert res["units"][0]["route"] == "scoped"
+
+
+def test_dependency_graph_enabled_by_default_without_config(tmp_path):
+    """With no [tool.pytest_telescope.dependency_graph] section and no markers, tests auto-discover imports and run scoped."""
+    _write(
+        tmp_path,
+        "pyproject.toml",
+        """\
+[tool.pytest.ini_options]
+pythonpath = ["."]
+
+[tool.pytest_telescope]
+test_roots = ["tests"]
+""",
+    )
+    _write(tmp_path, "pkg/__init__.py", "")
+    _write(tmp_path, "pkg/leaf.py", "VAL = 7\n")
+    _write(tmp_path, "pkg/mid.py", "from pkg.leaf import VAL\ndef get():\n    return VAL\n")
+    _write(tmp_path, "pkg/unused.py", "UNUSED = 99\n")
+    _write(
+        tmp_path,
+        "tests/test_zero_config.py",
+        """\
+from pathlib import Path
+from pkg.mid import get
+
+def test_auto_scoped():
+    assert get() == 7
+    assert Path("pkg/mid.py").exists()
+    assert Path("pkg/leaf.py").exists()
+    assert not Path("pkg/unused.py").exists()
+""",
+    )
+    cache = tmp_path.parent / (tmp_path.name + "-cache")
+    first = controller.run(tmp_path, cache_dir=cache)
+    assert first["status"] == "passed", first
+    assert first["units"][0]["route"] == "scoped"
+    assert first["units"][0]["outcome"] == "executed"
+
+    second = controller.run(tmp_path, cache_dir=cache)
+    assert second["status"] == "passed", second
+    assert second["units"][0]["outcome"] == "reused"
+
+
+def test_sibling_helper_package_relative_import_in_non_package_subdir(tmp_path):
+    """Sibling fallback must not pollute _file_to_module and break relative imports inside helper packages."""
+    _write(
+        tmp_path,
+        "pyproject.toml",
+        """\
+[tool.pytest_telescope]
+test_roots = ["tests"]
+""",
+    )
+    _write(tmp_path, "tests/sub/helper_pkg/__init__.py", "from .util import VALUE\n")
+    _write(tmp_path, "tests/sub/helper_pkg/util.py", "VALUE = 'nested-sibling-ok'\n")
+    _write(
+        tmp_path,
+        "tests/sub/test_sibling_pkg.py",
+        """\
+from pathlib import Path
+import helper_pkg
+
+def test_relative_import_inside_sibling_package():
+    assert helper_pkg.VALUE == "nested-sibling-ok"
+    assert Path("tests/sub/helper_pkg/__init__.py").exists()
+    assert Path("tests/sub/helper_pkg/util.py").exists()
+""",
+    )
+    cache = tmp_path.parent / (tmp_path.name + "-cache")
+    res = controller.run(tmp_path, cache_dir=cache)
+    assert res["status"] == "passed", res
     assert res["units"][0]["route"] == "scoped"

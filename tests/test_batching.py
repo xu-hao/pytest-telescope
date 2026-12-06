@@ -161,7 +161,13 @@ def test_default_case_mode_and_singleton_batch_profiles_are_mutually_ineligible(
 
 
 def test_unequal_scopes_remain_separate_and_equivalent_expansions_share(project):
-    configure(project, extra='[tool.pytest_telescope.bundles.left]\ninputs=["left.txt"]\n')
+    configure(
+        project,
+        extra=(
+            "[tool.pytest_telescope.dependency_graph]\nenabled = false\n"
+            '[tool.pytest_telescope.bundles.left]\ninputs=["left.txt"]\n'
+        ),
+    )
     put(project, "left.txt", "left")
     put(project, "right.txt", "right")
     put(

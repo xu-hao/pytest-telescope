@@ -164,7 +164,11 @@ def test_body(request):
             f'[tool.pytest_telescope.suites.{name}]\nroot = "{name}"\n'
             f'config = "{name}/pyproject.toml"\ntest_roots = ["{name}/tests"]\n'
         )
-    put(project.root, "pyproject.toml", "\n".join(configuration))
+    put(
+        project.root,
+        "pyproject.toml",
+        "[tool.pytest_telescope.dependency_graph]\nenabled = false\n" + "\n".join(configuration),
+    )
     assert not model.load(project.root).scope_possible
     observed = {"frames": [], "returned": [], "processes": []}
     with observe_ordinary(observed), pytest.raises(DeclarationError) as caught:

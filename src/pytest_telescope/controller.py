@@ -2028,6 +2028,8 @@ def run(
             if blocked is None:
                 published = set(pending.publish())
                 progress["published"] = True
+                if published and manifest.dep_graph is not None:
+                    manifest.dep_graph.flush_cache()
             else:
                 # A completed success is not reusable until every owned copy is removed.
                 stop("infrastructure_error", blocked)
@@ -2224,6 +2226,8 @@ def main(argv=None):
                 )
             selected_targets = options.targets or manifest.inventory
             explained = [manifest.dep_graph.explain(target) for target in selected_targets]
+            if not options.no_cache:
+                manifest.dep_graph.flush_cache()
             result = {
                 "mode": "deps",
                 "python_roots": list(manifest.dep_graph.config.python_roots),

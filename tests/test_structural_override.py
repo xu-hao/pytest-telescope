@@ -336,6 +336,8 @@ def test_structural_narrowing_keeps_unmarked_cases_ordinary(project, mode):
         project,
         "tests/core/test_alpha.py",
         "from pathlib import Path\n"
+        "import pytest\n"
+        "pytestmark = pytest.mark.telescope(telescoped=False)\n"
         "def test_ordinary():\n"
         '    assert Path("private.txt").read_text() == "synthetic undeclared input"\n'
         '    assert Path("tests/core/test_beta.py").is_file()\n',

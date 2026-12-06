@@ -49,9 +49,11 @@ containing test source and configuration source. A policy-only `cache=False` mar
 absence assertion does not make a case scoped. Any inherited `cache=False` disables
 successful-result reuse for that item.
 
-A case without such a field is ordinary: it runs in an ordinary pytest session on every
-invocation and is never cached. pytest-telescope does not snapshot, walk or hash
-undeclared project files for it.
+A case without a scope field is scoped by default through the
+[cached definition dependency graph](#cached-definition-dependency-graph) (unless opted out
+with `telescoped=False`, `default_scoped = false`, or `enabled = false`). An ordinary case
+runs in an ordinary pytest session on every invocation and is never cached;
+pytest-telescope does not snapshot, walk or hash undeclared project files for it.
 
 Scoped sessions use the invoking environment's installed distributions read-only. An
 editable distribution whose source directory lies outside the project is unsupported in
@@ -722,10 +724,13 @@ ran.
 
 ## Cached definition dependency graph
 
-Optional static dependency discovery under `[tool.pytest_telescope.dependency_graph]`
-builds a bounded, cached **module-level definition dependency graph** over project Python
-source so tests only need to declare direct non-import dependencies (if any) and
-pytest-telescope computes the transitive closure automatically.
+By default (`[tool.pytest_telescope.dependency_graph]` with `enabled = true` and
+`default_scoped = true`), pytest-telescope builds a bounded, cached **module-level
+definition dependency graph** over project Python source so tests only need to declare
+direct non-import dependencies (if any) and pytest-telescope computes the transitive
+closure automatically. Set `enabled = false` to disable static discovery and use manual
+declarations only, or `default_scoped = false` to keep static discovery active only for
+explicitly scoped tests.
 
 Nodes in the graph are `(file_path, def_name)` pairs, where `def_name` is:
 
@@ -745,16 +750,18 @@ Fixture parameters, `@pytest.mark.usefixtures`, `autouse=True` fixtures, and lit
 granularity.
 
 Per-file AST summaries are pure functions of file bytes, keyed by SHA-256 and cached under
-`<cache_dir>/dep_graph/` (bypassed with `--no-cache` or `cache = false`). Cross-module
-edges, transitive closure, and configuration overrides are resolved deterministically in
-memory over those summaries and projected to canonical project inputs that remain subject
-to Bubblewrap's [one-path rule](bubblewrap.md#one-path-for-every-file) and fail-closed
-verification.
+`<cache_dir>/dep_graph/` when cache records are published (bypassed with `--no-cache` or
+`cache = false`, and never written on refused or ordinary-only runs). Module lookup
+resolves imports on demand under `python_roots` without walking unrelated directories.
+Cross-module edges, transitive closure, and configuration overrides are resolved
+deterministically in memory over those summaries and projected to canonical project inputs
+that remain subject to Bubblewrap's [one-path rule](bubblewrap.md#one-path-for-every-file)
+and fail-closed verification.
 
 ```toml
 [tool.pytest_telescope.dependency_graph]
-enabled = true
-default_scoped = true       # default when enabled; every suite test is scoped unless opted out
+enabled = true              # default; set false for manual-only declarations
+default_scoped = true       # default; every suite test is scoped unless opted out
 python_roots = ["src", "."] # optional; auto-inferred from pythonpath, suite roots, src/, and "."
 include_conftest = true     # default; include ancestor conftest.py files and their closure
 cache = true                # default; cache per-file AST summaries by SHA-256

@@ -249,6 +249,7 @@ def test_mixed_file_ordinary_collection_records_scoped_marker_names(tmp_path):
         "import pytest\n"
         "@pytest.mark.used\n@pytest.mark.telescope(inputs=[])\n"
         "def test_scoped(): pass\n"
+        "@pytest.mark.telescope(telescoped=False)\n"
         "def test_ordinary(): pass\n",
     )
     options = {"arguments": ["--strict-markers"]}
@@ -322,7 +323,9 @@ def test_collect_only_primes_scoped_inventory_without_running_bodies(tmp_path):
     put(
         tmp_path,
         "tests/test_ordinary.py",
-        "from pathlib import Path\ndef test_ordinary():\n    Path('ordinary_ran').write_text('yes')\n",
+        "from pathlib import Path\nimport pytest\n"
+        "pytestmark = pytest.mark.telescope(telescoped=False)\n"
+        "def test_ordinary():\n    Path('ordinary_ran').write_text('yes')\n",
     )
     first = controller.run(tmp_path, collect_only=True)
     assert first["status"] == "passed", first
@@ -344,9 +347,10 @@ def test_collect_only_does_not_publish_when_outer_cleanup_fails(tmp_path, monkey
     def failed_outer_cleanup(root):
         nonlocal allocations
         allocations += 1
+        current = allocations
         with invocation(root) as directory:
             yield directory
-        if allocations == 1:
+        if current == 1:
             raise sandbox.CleanupError("owned outer cleanup failed")
 
     monkeypatch.setattr(sandbox, "invocation", failed_outer_cleanup)

@@ -172,6 +172,7 @@ def test_ordinary():
             ".pytest_cache/private": "excluded",
             "__pycache__/private": "excluded",
         },
+        "[tool.pytest_telescope.dependency_graph]\nenabled = false\n"
         '[tool.pytest_telescope.defaults]\ninputs = ["default.txt"]\n',
     )
     for _ in range(2):
@@ -206,7 +207,8 @@ if Path(__file__) == Path({str(moved)!r}):
 {marker}
 def test_case(): pass
 """,
-        }
+        },
+        "[tool.pytest_telescope.dependency_graph]\nenabled = false\n",
     )
     first = project.run()
     assert_outcomes(first, executed=1)
@@ -258,7 +260,8 @@ import pytest
 @pytest.mark.telescope(cache=False)
 def test_case(): pass
 """,
-        }
+        },
+        "[tool.pytest_telescope.dependency_graph]\nenabled = false\n",
     )
     assert project.run(expected=4)["status"] == "declaration_error"
 
@@ -275,7 +278,8 @@ module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 def test_case(): pass
 """,
-        }
+        },
+        "[tool.pytest_telescope.dependency_graph]\nenabled = false\n",
     )
     assert project.run(expected=4)["status"] == "declaration_error"
 
@@ -297,6 +301,7 @@ def test_explicit():
             "default.txt": "default",
             "unrelated.txt": "first",
         },
+        "[tool.pytest_telescope.dependency_graph]\nenabled = false\n"
         '[tool.pytest_telescope.defaults]\ninputs = ["default.txt"]\n',
     )
     summary = project.run()

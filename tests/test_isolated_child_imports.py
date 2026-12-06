@@ -350,7 +350,7 @@ def test_outside_project_editable_install_does_not_block_ordinary_tests(tmp_path
     put(
         project,
         "tests/test_ordinary.py",
-        "import pytest\n\ndef test_ordinary():\n    assert True\n",
+        "import pytest\n\npytestmark = pytest.mark.telescope(telescoped=False)\n\ndef test_ordinary():\n    assert True\n",
     )
     completed = subprocess.run(
         [str(interpreter), "-m", "pytest_telescope", "run", "--explain"],

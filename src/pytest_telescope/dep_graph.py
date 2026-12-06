@@ -32,7 +32,6 @@ from .model import (
     regular_bytes,
     relative,
     sequence,
-    walk_bounded,
 )
 from .result import owner_identity
 
@@ -942,11 +941,9 @@ def parse_config(
     suites,
     excluded: set[str],
 ) -> DepGraphConfig | None:
-    """Validate optional [tool.pytest_telescope.dependency_graph] configuration."""
-    if raw_spec is None:
-        return None
+    """Validate [tool.pytest_telescope.dependency_graph] (enabled by default)."""
     spec = mapping(
-        raw_spec,
+        {} if raw_spec is None else raw_spec,
         "dependency_graph",
         {
             "enabled",
@@ -958,7 +955,7 @@ def parse_config(
             "overrides",
         },
     )
-    enabled = spec.get("enabled", False)
+    enabled = spec.get("enabled", True)
     if type(enabled) is not bool:
         raise DeclarationError("dependency_graph.enabled must be a boolean")
     if not enabled:
@@ -1166,8 +1163,9 @@ class DependencyGraph:
         self._bundles = bundles
         self._distributions = distributions
         self._summaries: dict[str, _FileSummary] = {}
-        self._module_index: dict[str, str] = {}
-        self._file_to_module: dict[str, tuple[str, bool]] = {}
+        self._pending_cache_writes: dict[str, _FileSummary] = {}
+        self._module_cache: dict[tuple[str, str | None], str | None] = {}
+        self._file_to_module: dict[str, tuple[str, bool] | None] = {}
         self._owner_maps: dict[str, dict[str, str]] = {}
         self._override_by_owner: dict[str, dict[str, tuple[int, OverrideSpec]]] = {}
         self._closure_cache: dict[tuple[str, tuple[str, ...]], tuple[tuple[str, ...], dict]] = {}
@@ -1182,49 +1180,60 @@ class DependencyGraph:
                     len(parts),
                     ov,
                 )
-        self._build_module_index()
 
-    def _build_module_index(self):
-        """Index project Python modules under configured python_roots without parsing them."""
-        excluded_memo = {}
+    def _module_info_for_file(self, filename: str) -> tuple[str, bool] | None:
+        if filename in self._file_to_module:
+            return self._file_to_module[filename]
+        file_parts = PurePosixPath(filename).parts
+        info = None
         for py_root in self.config.python_roots:
-            base = self.root if py_root == "." else self.root / py_root
-            if not base.is_dir():
+            root_parts = () if py_root == "." else PurePosixPath(py_root).parts
+            if root_parts and file_parts[: len(root_parts)] != root_parts:
                 continue
-            entries = walk_bounded(
-                self.root,
-                base,
-                excluded=self.excluded,
-                budget=self.budget,
-                max_visits=self.max_visits,
-            )
-            for candidate in entries:
-                if candidate.is_dir() or candidate.suffix != ".py":
-                    continue
-                rel = candidate.relative_to(self.root).as_posix()
-                if excluded_namespace(self.root, rel, self.excluded, excluded_memo):
-                    continue
-                if _follow_safe_symlink_chain(self.root, rel, self.excluded) is None:
-                    continue
-                sub = candidate.relative_to(base)
-                parts = list(sub.parts)
-                is_pkg = parts[-1] == "__init__.py"
-                if is_pkg:
-                    mod_parts = parts[:-1]
-                else:
-                    mod_parts = [*parts[:-1], sub.stem]
-                if not mod_parts or not all(p.isidentifier() for p in mod_parts):
-                    continue
-                mod_name = ".".join(mod_parts)
-                if mod_name not in self._module_index:
-                    self._module_index[mod_name] = rel
-                if rel not in self._file_to_module:
-                    self._file_to_module[rel] = (mod_name, is_pkg)
+            rel_parts = file_parts[len(root_parts) :]
+            if not rel_parts or not rel_parts[-1].endswith(".py"):
+                continue
+            is_pkg = rel_parts[-1] == "__init__.py"
+            mod_parts = rel_parts[:-1] if is_pkg else (*rel_parts[:-1], rel_parts[-1][:-3])
+            if mod_parts and all(p.isidentifier() for p in mod_parts):
+                info = (".".join(mod_parts), is_pkg)
+                break
+        self._file_to_module[filename] = info
+        return info
 
     def _cache_path(self, sha256: str) -> Path | None:
         if self.cache_dir is None:
             return None
         return self.cache_dir / sha256[:2] / f"{sha256}.json"
+
+    def flush_cache(self) -> None:
+        """Persist buffered per-file AST summaries atomically (called only after publication)."""
+        if self.cache_dir is None or not self._pending_cache_writes:
+            return
+        pending = self._pending_cache_writes
+        self._pending_cache_writes = {}
+        for sha, parsed in pending.items():
+            cached_path = self._cache_path(sha)
+            if cached_path is None:
+                continue
+            try:
+                cached_path.parent.mkdir(parents=True, exist_ok=True)
+                fd, tmp_name = tempfile.mkstemp(
+                    dir=cached_path.parent, prefix=".tmp-dep-", suffix=".json"
+                )
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                        json.dump(
+                            _summary_to_json(parsed), handle, sort_keys=True, separators=(",", ":")
+                        )
+                    os.replace(tmp_name, cached_path)
+                except OSError:
+                    try:
+                        os.unlink(tmp_name)
+                    except OSError:
+                        pass
+            except OSError:
+                pass
 
     def summary(self, filename: str) -> _FileSummary | None:
         if filename in self._summaries:
@@ -1242,7 +1251,7 @@ class DependencyGraph:
         self._total_source += len(content)
         if self._total_source > markers.MAX_TOTAL_SOURCE:
             raise DeclarationError(
-                "Python source for dependency graph exceeds the "
+                "Python source for static discovery exceeds the "
                 f"{markers.size_text(markers.MAX_TOTAL_SOURCE)} total budget"
             )
         sha = hashlib.sha256(content).hexdigest()
@@ -1264,34 +1273,17 @@ class DependencyGraph:
         self._total_nodes += node_count
         if self._total_nodes > markers.MAX_TOTAL_NODES:
             raise DeclarationError(
-                "Python syntax for dependency graph exceeds the total budget of "
+                "Python syntax for static discovery exceeds the total budget of "
                 f"{markers.MAX_TOTAL_NODES:,} AST nodes"
             )
         self.cache_misses += 1
         self._summaries[filename] = parsed
-        if cached_path is not None:
-            try:
-                cached_path.parent.mkdir(parents=True, exist_ok=True)
-                fd, tmp_name = tempfile.mkstemp(
-                    dir=cached_path.parent, prefix=".tmp-dep-", suffix=".json"
-                )
-                try:
-                    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                        json.dump(
-                            _summary_to_json(parsed), handle, sort_keys=True, separators=(",", ":")
-                        )
-                    os.replace(tmp_name, cached_path)
-                except OSError:
-                    try:
-                        os.unlink(tmp_name)
-                    except OSError:
-                        pass
-            except OSError:
-                pass
+        if self.cache_dir is not None:
+            self._pending_cache_writes[sha] = parsed
         return parsed
 
     def _package_of(self, filename: str) -> str:
-        info = self._file_to_module.get(filename)
+        info = self._module_info_for_file(filename)
         if info is not None:
             mod_name, is_pkg = info
             if is_pkg:
@@ -1331,22 +1323,45 @@ class DependencyGraph:
     ) -> str | None:
         if not mod_name:
             return None
-        hit = self._module_index.get(mod_name)
-        if hit is not None:
-            return hit
+        parts = mod_name.split(".")
+        if not all(p.isidentifier() for p in parts):
+            return None
+        imp_dir = (
+            PurePosixPath(importing_file).parent.as_posix()
+            if importing_file is not None and len(parts) == 1
+            else None
+        )
+        cache_key = (mod_name, imp_dir)
+        if cache_key in self._module_cache:
+            return self._module_cache[cache_key]
+
+        found = None
+        for py_root in self.config.python_roots:
+            root_parts = () if py_root == "." else PurePosixPath(py_root).parts
+            pkg_cand = PurePosixPath(*root_parts, *parts, "__init__.py").as_posix()
+            if _follow_safe_symlink_chain(self.root, pkg_cand, self.excluded) is not None:
+                found = pkg_cand
+                break
+            mod_cand = PurePosixPath(*root_parts, *parts[:-1], f"{parts[-1]}.py").as_posix()
+            if _follow_safe_symlink_chain(self.root, mod_cand, self.excluded) is not None:
+                found = mod_cand
+                break
+
         # Sibling fallback for non-package test directories (matches pytest prepend mode).
-        if importing_file is not None and "." not in mod_name and mod_name.isidentifier():
-            parent = PurePosixPath(importing_file).parent
-            if parent.as_posix() != ".":
-                init_file = (parent / "__init__.py").as_posix()
-                if not (self.root / init_file).is_file():
-                    for cand in (
-                        (parent / f"{mod_name}.py").as_posix(),
-                        (parent / mod_name / "__init__.py").as_posix(),
-                    ):
-                        if _follow_safe_symlink_chain(self.root, cand, self.excluded) is not None:
-                            return cand
-        return None
+        if found is None and imp_dir is not None and imp_dir != ".":
+            parent = PurePosixPath(imp_dir)
+            init_file = (parent / "__init__.py").as_posix()
+            if not (self.root / init_file).is_file():
+                for cand in (
+                    (parent / mod_name / "__init__.py").as_posix(),
+                    (parent / f"{mod_name}.py").as_posix(),
+                ):
+                    if _follow_safe_symlink_chain(self.root, cand, self.excluded) is not None:
+                        found = cand
+                        break
+
+        self._module_cache[cache_key] = found
+        return found
 
     def _package_init_files(self, mod_name: str) -> list[str]:
         """Return every ancestor package __init__.py file for mod_name."""
@@ -1354,7 +1369,7 @@ class DependencyGraph:
         parts = mod_name.split(".")
         for depth in range(1, len(parts)):
             prefix = ".".join(parts[:depth])
-            target = self._module_index.get(prefix)
+            target = self._resolve_module_file(prefix)
             if target is not None and (target.endswith("/__init__.py") or target == "__init__.py"):
                 files.append(target)
         return files
@@ -1387,7 +1402,7 @@ class DependencyGraph:
         if symbol in summ.defs:
             results.append((target_file, symbol))
             return results
-        info = self._file_to_module.get(target_file)
+        info = self._module_info_for_file(target_file)
         if info is not None and info[1]:
             sub_mod = f"{info[0]}.{symbol}"
             sub_file = self._resolve_module_file(sub_mod)

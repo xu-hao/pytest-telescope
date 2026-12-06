@@ -48,6 +48,11 @@ def configurations():
 def write_variant(destination, scoped):
     """Copy the workload; scoped copies turn each scope comment into a module declaration."""
     shutil.copytree(WORKLOAD, destination)
+    if not scoped:
+        cfg = destination / "pyproject.toml"
+        cfg.write_text(
+            cfg.read_text() + "\n[tool.pytest_telescope.dependency_graph]\nenabled = false\n"
+        )
     for path in sorted((destination / "tests").glob("test_*.py")):
         text = path.read_text()
         if scoped:

@@ -205,6 +205,7 @@ def test_mixed_file_scoped_cases_never_run_on_the_host(project, monkeypatch):
         "        log.write(str(Path.cwd()) + '\\n')\n"
         "    return Path.cwd()\n"
         "\n"
+        "@pytest.mark.telescope(telescoped=False)\n"
         "def test_ordinary(where):\n"
         "    assert Path('notes.txt').exists()\n"
         "\n"

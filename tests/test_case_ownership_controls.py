@@ -165,6 +165,7 @@ def test_scoped():
     assert Path("default.txt").is_file()
     assert not Path("unrelated.txt").exists()
 """,
+        "[tool.pytest_telescope.dependency_graph]\nenabled = false\n"
         '[tool.pytest_telescope.defaults]\ninputs = ["default.txt"]\n',
     )
     write(root, "default.txt", "shared only by scoped cases")

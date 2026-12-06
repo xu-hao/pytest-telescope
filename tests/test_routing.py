@@ -36,7 +36,12 @@ def stand_in_bwrap(directory, message):
 @pytest.fixture
 def project(tmp_path):
     root = tmp_path / "project"
-    put(root, "pyproject.toml", '[tool.pytest_telescope]\ntest_roots = ["tests"]\n')
+    put(
+        root,
+        "pyproject.toml",
+        '[tool.pytest_telescope]\ntest_roots = ["tests"]\n'
+        "[tool.pytest_telescope.dependency_graph]\nenabled = false\n",
+    )
     put(root, "notes.txt", "undeclared project note\n")
     return root
 
@@ -75,6 +80,7 @@ def test_unmarked_cases_run_as_fresh_ordinary_pytest_without_bubblewrap(
         project,
         "pyproject.toml",
         '[tool.pytest_telescope]\ntest_roots = ["tests"]\n'
+        "[tool.pytest_telescope.dependency_graph]\nenabled = false\n"
         '[tool.pytest_telescope.defaults]\ninputs = ["notes.txt"]\n',
     )
     stand_in = stand_in_bwrap(tmp_path / "bin", NAMESPACE_DENIAL)

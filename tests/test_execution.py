@@ -76,6 +76,10 @@ def test_content_and_metadata_invalidation(project):
 
 
 def test_new_tests_and_undeclared_conftest_never_disappear(project):
+    cfg = project / "pyproject.toml"
+    cfg.write_text(
+        cfg.read_text() + "\n[tool.pytest_telescope.dependency_graph]\nenabled = false\n"
+    )
     run(project)
     (project / "test_new.py").write_text("def test_new(): assert False\n")
     added = controller.run(project)

@@ -24,7 +24,10 @@ SCENARIOS = [
 def project(tmp_path, monkeypatch):
     root = tmp_path / "project"
     (root / "tests").mkdir(parents=True)
-    (root / "pyproject.toml").write_text('[tool.pytest_telescope]\ntest_roots = ["tests"]\n')
+    (root / "pyproject.toml").write_text(
+        '[tool.pytest_telescope]\ntest_roots = ["tests"]\n'
+        "[tool.pytest_telescope.dependency_graph]\nenabled = false\n"
+    )
     monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
     for name in ("PYTEST_ADDOPTS", "PYTEST_PLUGINS", "PYTHONPATH"):
         monkeypatch.delenv(name, raising=False)
