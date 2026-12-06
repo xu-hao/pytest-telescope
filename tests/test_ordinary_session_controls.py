@@ -19,7 +19,10 @@ from pytest_telescope import controller
 def project(tmp_path, monkeypatch):
     root = tmp_path / "project"
     (root / "tests").mkdir(parents=True)
-    (root / "pyproject.toml").write_text('[tool.pytest_telescope]\ntest_roots = ["tests"]\n')
+    (root / "pyproject.toml").write_text(
+        '[tool.pytest_telescope]\ntest_roots = ["tests"]\n'
+        "[tool.pytest_telescope.dependency_graph]\nenabled = false\n"
+    )
     monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
     for name in ("PYTEST_ADDOPTS", "PYTEST_PLUGINS", "PYTHONPATH"):
         monkeypatch.delenv(name, raising=False)
@@ -111,7 +114,9 @@ def test_ordinary_session_infrastructure_takes_precedence_over_member_failure(
             f'config = "{name}/pyproject.toml"\n'
             f'test_roots = ["{name}/tests"]\n'
         )
-    (project / "pyproject.toml").write_text("\n".join(configuration))
+    (project / "pyproject.toml").write_text(
+        "[tool.pytest_telescope.dependency_graph]\nenabled = false\n" + "\n".join(configuration)
+    )
 
     report = controller.run(project, explain=True)
     print(json.dumps({"report": report}, sort_keys=True))

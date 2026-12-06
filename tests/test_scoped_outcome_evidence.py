@@ -93,6 +93,7 @@ def test_second():
 def test_environment_inheritance_and_empty_marker_routing(tmp_path, monkeypatch):
     configure(
         tmp_path,
+        "[tool.pytest_telescope.dependency_graph]\nenabled = false\n"
         '[tool.pytest_telescope.defaults]\nenv = ["DEFAULT_OPTION"]\n'
         '[tool.pytest_telescope.bundles.shared]\nenv = ["BUNDLE_OPTION"]\n',
     )
@@ -548,7 +549,7 @@ def test_real(): pass
 
 @pytest.mark.parametrize("skipped", [False, True])
 def test_ordinary_file_without_collected_cases_has_honest_file_coverage(tmp_path, skipped):
-    configure(tmp_path)
+    configure(tmp_path, "[tool.pytest_telescope.dependency_graph]\nenabled = false\n")
     source = (
         'import pytest\npytest.skip("ordinary unavailable", allow_module_level=True)\n'
         if skipped

@@ -25,6 +25,7 @@ def project(request, tmp_path):
     put(
         root,
         "pyproject.toml",
+        "[tool.pytest_telescope.dependency_graph]\nenabled = false\n"
         "[tool.pytest_telescope.suites.subproject]\n"
         'root = "subproject"\nconfig = "subproject/pytest.ini"\n'
         'test_roots = ["subproject/tests"]\n',

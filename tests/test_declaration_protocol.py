@@ -180,7 +180,12 @@ def test_actual_changed_declaration_sets_true_and_keeps_typed_refusal(tmp_path, 
 
 
 def test_ordinary_protocol_keeps_its_field_and_strict_coherence(tmp_path, monkeypatch):
-    put(tmp_path, "pyproject.toml", '[tool.pytest_telescope]\ntest_roots=["tests"]\n')
+    put(
+        tmp_path,
+        "pyproject.toml",
+        '[tool.pytest_telescope]\ntest_roots=["tests"]\n'
+        "[tool.pytest_telescope.dependency_graph]\nenabled = false\n",
+    )
     put(tmp_path, "tests/test_case.py", "def test_case(): pass\n")
     original, records = ordinary.session, []
 

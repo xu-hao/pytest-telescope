@@ -180,7 +180,9 @@ def test_workers_are_validated_before_the_sandbox_is_prepared(tmp_path, monkeypa
     def prepare(root):
         pytest.fail("the sandbox must not be prepared for an invalid worker count")
 
-    (tmp_path / "pyproject.toml").write_text("[tool.pytest_telescope]\n")
+    (tmp_path / "pyproject.toml").write_text(
+        "[tool.pytest_telescope]\n[tool.pytest_telescope.dependency_graph]\nenabled = false\n"
+    )
     module_rows(tmp_path, [("test_one.py", ["one"])])
     monkeypatch.setattr(sandbox, "prepare", prepare)
     for value in (True, 0, -1, 1.5, 33):
@@ -192,7 +194,9 @@ def test_failed_collection_is_a_failure_even_with_parked_scoped_cases(
     tmp_path, sandbox_double, module_rows
 ):
     """Known scoped cases left unexecuted by a failed collection are not an outage."""
-    (tmp_path / "pyproject.toml").write_text("[tool.pytest_telescope]\n")
+    (tmp_path / "pyproject.toml").write_text(
+        "[tool.pytest_telescope]\n[tool.pytest_telescope.dependency_graph]\nenabled = false\n"
+    )
     rows = module_rows(tmp_path, [("test_scoped.py", ["scoped"])])
     (tmp_path / "test_broken.py").write_text('raise RuntimeError("synthetic import failure")\n')
 

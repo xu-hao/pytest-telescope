@@ -238,6 +238,8 @@ def test_same_file_has_independent_suite_case_identities(project):
         project,
         "pyproject.toml",
         """
+[tool.pytest_telescope.dependency_graph]
+enabled = false
 [tool.pytest_telescope.suites.first]
 root = "."
 config = "pyproject.toml"

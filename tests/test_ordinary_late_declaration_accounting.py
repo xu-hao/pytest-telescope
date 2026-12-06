@@ -14,7 +14,9 @@ from pytest_telescope.result import validate_ordinary
 def project(root, *, mutate=False, invalid=False, collection_change=False):
     (root / "tests").mkdir()
     (root / "pyproject.toml").write_text(
-        '[tool.pytest_telescope]\ntest_roots = ["tests"]\n', encoding="utf-8"
+        '[tool.pytest_telescope]\ntest_roots = ["tests"]\n'
+        "[tool.pytest_telescope.dependency_graph]\nenabled = false\n",
+        encoding="utf-8",
     )
     marker = "'invalid'" if invalid else "False"
     change = (

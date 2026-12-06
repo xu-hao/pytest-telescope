@@ -91,6 +91,9 @@ def test_hidden_execution_request_refuses_before_imports(project, source):
 
 
 def test_telescope_flag_runs_an_ordinary_project_as_one_ordinary_session(project):
+    (project / "pyproject.toml").write_text(
+        "[tool.pytest_telescope.dependency_graph]\nenabled = false\n"
+    )
     (project / "test_subject.py").write_text(
         "from pathlib import Path\ndef test_ordinary():\n    Path('ran').write_text('host')\n"
     )
@@ -172,6 +175,17 @@ def test_plan_is_sorted_complete_and_does_not_import(project):
             "test_another.py",
             "test_subject.py",
         ],
+        "dependency_graph": {
+            "enabled": True,
+            "default_scoped": True,
+            "python_roots": ["."],
+            "include_conftest": True,
+            "cache": True,
+            "files": {
+                "test_another.py": ["conftest.py", "test_another.py"],
+                "test_subject.py": ["conftest.py", "test_subject.py"],
+            },
+        },
         "declarations": [
             {
                 "file": name,
@@ -195,6 +209,9 @@ def test_plan_is_sorted_complete_and_does_not_import(project):
 
 def test_unmarked_plan_is_ordinary_and_hashes_nothing_without_imports(project):
     forbid_imports(project)
+    (project / "pyproject.toml").write_text(
+        "[tool.pytest_telescope.dependency_graph]\nenabled = false\n"
+    )
     (project / ".hidden.json").write_text("{}")
     result = invoke(project, "--telescope-plan")
     assert result.returncode == 0, result.stdout + result.stderr

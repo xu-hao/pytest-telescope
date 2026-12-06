@@ -218,6 +218,7 @@ def test_common_ancestor_root_with_independent_cwd_runs_and_reports_sibling_test
     put(
         project,
         "pyproject.toml",
+        "[tool.pytest_telescope.dependency_graph]\nenabled = false\n"
         "[tool.pytest_telescope.suites.combined]\n"
         'root = "."\n'
         'cwd = "subproject"\n'
@@ -273,6 +274,7 @@ def test_common_ancestor_root_names_sibling_files_on_collection_failure_and_skip
     put(
         project,
         "pyproject.toml",
+        "[tool.pytest_telescope.dependency_graph]\nenabled = false\n"
         "[tool.pytest_telescope.suites.combined]\n"
         'root = "."\n'
         'cwd = "subproject"\n'

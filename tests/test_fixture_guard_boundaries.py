@@ -85,7 +85,11 @@ def test_guard_refuses_mixed_ordinary_boundary_before_ordinary_session(tmp_path,
         "tests/test_scoped.py",
         "import pytest\npytestmark = pytest.mark.telescope(inputs=[])\ndef test_item(): pass\n",
     )
-    put(tmp_path, "tests/test_ordinary.py", "def test_item(): pass\n")
+    put(
+        tmp_path,
+        "tests/test_ordinary.py",
+        "import pytest\npytestmark = pytest.mark.telescope(telescoped=False)\ndef test_item(): pass\n",
+    )
     calls = []
     original = ordinary.session
 

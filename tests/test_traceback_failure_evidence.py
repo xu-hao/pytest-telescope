@@ -29,7 +29,7 @@ def put_zip(root, name, entries):
 
 def scope_header(route, *inputs):
     if route != "scoped":
-        return ""
+        return "import pytest\npytestmark = pytest.mark.telescope(telescoped=False)\n"
     return f"import pytest\npytestmark = pytest.mark.telescope(inputs={list(inputs)!r})\n"
 
 
@@ -54,7 +54,12 @@ def failure_rows(report, route):
 )
 def test_generated_code_failure_reports_runtime(tmp_path, route, statement, expected_type):
     project = tmp_path / "project"
-    put(project, "pyproject.toml", '[tool.pytest_telescope]\ntest_roots = ["tests"]\n')
+    put(
+        project,
+        "pyproject.toml",
+        '[tool.pytest_telescope]\ntest_roots = ["tests"]\n'
+        "[tool.pytest_telescope.dependency_graph]\nenabled = false\n",
+    )
     put(project, "data.txt", "ok\n")
     # Even if a project file literally named `<string>` exists in cwd, generated code
     # must still report `<runtime>`.
@@ -76,7 +81,12 @@ def test_generated_code_failure_reports_runtime(tmp_path, route, statement, expe
 @pytest.mark.parametrize("route", ["ordinary", "scoped"])
 def test_generated_fixture_setup_failure_reports_runtime(tmp_path, route):
     project = tmp_path / "project"
-    put(project, "pyproject.toml", '[tool.pytest_telescope]\ntest_roots = ["tests"]\n')
+    put(
+        project,
+        "pyproject.toml",
+        '[tool.pytest_telescope]\ntest_roots = ["tests"]\n'
+        "[tool.pytest_telescope.dependency_graph]\nenabled = false\n",
+    )
     put(project, "data.txt", "ok\n")
     put(
         project,
@@ -101,7 +111,12 @@ def test_generated_fixture_setup_failure_reports_runtime(tmp_path, route):
 @pytest.mark.parametrize("route", ["ordinary", "scoped"])
 def test_compile_with_relative_filename_reports_runtime(tmp_path, route):
     project = tmp_path / "project"
-    put(project, "pyproject.toml", '[tool.pytest_telescope]\ntest_roots = ["tests"]\n')
+    put(
+        project,
+        "pyproject.toml",
+        '[tool.pytest_telescope]\ntest_roots = ["tests"]\n'
+        "[tool.pytest_telescope.dependency_graph]\nenabled = false\n",
+    )
     put(project, "helpers/tool.py", "def ok():\n    return 1\n")
     put(
         project,
@@ -233,7 +248,12 @@ def test_relative_co_filename_import_in_subproject_reports_runtime(
 @pytest.mark.parametrize("route", ["ordinary", "scoped"])
 def test_stdlib_traceback_reports_runtime(tmp_path, route):
     project = tmp_path / "project"
-    put(project, "pyproject.toml", '[tool.pytest_telescope]\ntest_roots = ["tests"]\n')
+    put(
+        project,
+        "pyproject.toml",
+        '[tool.pytest_telescope]\ntest_roots = ["tests"]\n'
+        "[tool.pytest_telescope.dependency_graph]\nenabled = false\n",
+    )
     put(project, "data.txt", "ok\n")
     put(
         project,
@@ -258,7 +278,12 @@ def test_outside_project_module_traceback_reports_runtime(tmp_path):
     project = tmp_path / "project"
     external = tmp_path / "external"
     put(external, "outside.py", "def boom():\n    raise RuntimeError('outside')\n")
-    put(project, "pyproject.toml", '[tool.pytest_telescope]\ntest_roots = ["tests"]\n')
+    put(
+        project,
+        "pyproject.toml",
+        '[tool.pytest_telescope]\ntest_roots = ["tests"]\n'
+        "[tool.pytest_telescope.dependency_graph]\nenabled = false\n",
+    )
     put(
         project,
         "tests/test_external.py",

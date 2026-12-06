@@ -22,7 +22,8 @@ def project_at(tmp_path):
         root,
         "pyproject.toml",
         '[tool.pytest.ini_options]\npythonpath = ["."]\n'
-        '[tool.pytest_telescope]\ntest_roots = ["tests"]\n',
+        '[tool.pytest_telescope]\ntest_roots = ["tests"]\n'
+        "[tool.pytest_telescope.dependency_graph]\nenabled = false\n",
     )
     put(root, "helpers/__init__.py", "")
     put(root, "data/answer.txt", "42\n")

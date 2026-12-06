@@ -22,7 +22,9 @@ def project(tmp_path, monkeypatch):
             f'config = "{name}/pyproject.toml"\n'
             f'test_roots = ["{name}/tests"]\n'
         )
-    (root / "pyproject.toml").write_text("\n".join(configuration))
+    (root / "pyproject.toml").write_text(
+        "[tool.pytest_telescope.dependency_graph]\nenabled = false\n" + "\n".join(configuration)
+    )
     (root / "scoped" / "declared.txt").write_text("declared input\n")
     (root / "scoped" / "undeclared.txt").write_text("must stay outside the view\n")
     (root / "scoped" / "tests" / "test_view.py").write_text(
