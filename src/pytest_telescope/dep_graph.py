@@ -12,10 +12,12 @@ bounded canonical project inputs for Bubblewrap views.
 """
 
 import ast
+import fnmatch
 import hashlib
 import json
 import os
 import posixpath
+import stat as stat_mod
 import tempfile
 from collections import deque
 from dataclasses import dataclass, field
@@ -35,7 +37,7 @@ from .model import (
 )
 from .result import owner_identity
 
-CACHE_VERSION = "dep-graph-summary-v1"
+CACHE_VERSION = "dep-graph-summary-v2"
 MODULE_NODE = "<module>"
 MAX_EDGES = 16_384
 MAX_EDGE_TARGETS = 256
@@ -87,6 +89,7 @@ class DepGraphConfig:
     cache: bool
     edges: dict[tuple[str, str], tuple[str, ...]]
     overrides: dict[tuple[str, str | None], OverrideSpec]
+    python_functions: tuple[str, ...] = ("test_*",)
 
 
 @dataclass(frozen=True)
@@ -102,7 +105,6 @@ class ResolvedScope:
 @dataclass
 class _NodeSummary:
     kind: str
-    ast_sha256: str
     refs: tuple[str, ...]
     attr_refs: tuple[tuple[str, ...], ...]
     local_imports: tuple[dict, ...]
@@ -111,6 +113,13 @@ class _NodeSummary:
     autouse: bool
     fixture_name: str | None
     methods: tuple[str, ...] = ()
+    has_usefixtures: bool = False
+
+
+@dataclass(frozen=True)
+class _StaticClosure:
+    files: frozenset[str]
+    raw_inputs: frozenset[str]
 
 
 @dataclass
@@ -153,33 +162,34 @@ def _has_symlink_component(root: Path, rel: str) -> bool:
     return any((root / Path(*parts[:depth])).is_symlink() for depth in range(1, len(parts) + 1))
 
 
-def _follow_safe_symlink_chain(root: Path, rel: str, excluded: set[str]) -> list[str] | None:
+def _follow_safe_symlink_chain(
+    root: Path,
+    rel: str,
+    excluded: set[str],
+    excluded_memo: dict | None = None,
+) -> list[str] | None:
     """Follow leaf symlinks inside root, returning every link plus final target or None if unsafe."""
-    if not canonical_path(rel) or excluded_namespace(root, rel, excluded):
-        return None
-    # Reject symlinked ancestor directories (matches model.parent_fd O_NOFOLLOW).
-    parts = Path(rel).parts
-    if any((root / Path(*parts[:depth])).is_symlink() for depth in range(1, len(parts))):
-        return None
     chain: list[str] = []
     seen: set[str] = set()
     cur = rel
+    root_str = str(root)
     while True:
         if cur in seen or len(seen) >= MAX_SYMLINK_HOPS:
             return None
-        if not canonical_path(cur) or excluded_namespace(root, cur, excluded):
+        if not canonical_path(cur) or excluded_namespace(root, cur, excluded, excluded_memo):
             return None
-        cur_parts = Path(cur).parts
-        if any(
-            (root / Path(*cur_parts[:depth])).is_symlink() for depth in range(1, len(cur_parts))
-        ):
-            return None
-        path = root / cur
+        cur_parts = cur.split("/")
+        if len(cur_parts) > 1:
+            prefix = root_str
+            for part in cur_parts[:-1]:
+                prefix = os.path.join(prefix, part)
+                if os.path.islink(prefix):
+                    return None
+        path = os.path.join(root_str, cur)
         try:
             st = os.lstat(path)
         except OSError:
             return None
-        import stat as stat_mod
 
         if stat_mod.S_ISLNK(st.st_mode):
             seen.add(cur)
@@ -344,6 +354,7 @@ def _collect_expr_and_stmts(
     skip_nested_defs=False,
     skip_type_checking=True,
     skip_main_guard=False,
+    skip_undecorated_func_annotations=False,
 ):
     """Iteratively collect name refs, dotted attribute chains, and imports."""
     stack = list(reversed(nodes))
@@ -395,17 +406,18 @@ def _collect_expr_and_stmts(
                 stack.extend(reversed(node.decorator_list))
                 stack.extend(reversed(node.args.defaults))
                 stack.extend(reversed(node.args.kw_defaults))
-                if node.returns is not None:
-                    stack.append(node.returns)
-                for arg in (
-                    *node.args.posonlyargs,
-                    *node.args.args,
-                    *node.args.kwonlyargs,
-                    *([node.args.vararg] if node.args.vararg else []),
-                    *([node.args.kwarg] if node.args.kwarg else []),
-                ):
-                    if arg.annotation is not None:
-                        stack.append(arg.annotation)
+                if not (skip_undecorated_func_annotations and not node.decorator_list):
+                    if node.returns is not None:
+                        stack.append(node.returns)
+                    for arg in (
+                        *node.args.posonlyargs,
+                        *node.args.args,
+                        *node.args.kwonlyargs,
+                        *([node.args.vararg] if node.args.vararg else []),
+                        *([node.args.kwarg] if node.args.kwarg else []),
+                    ):
+                        if arg.annotation is not None:
+                            stack.append(arg.annotation)
                 continue
         if isinstance(node, ast.ClassDef) and skip_nested_defs:
             stack.extend(reversed(node.body))
@@ -428,10 +440,6 @@ def _collect_expr_and_stmts(
             continue
         children = list(ast.iter_child_nodes(node))
         stack.extend(reversed(children))
-
-
-def _ast_hash(node):
-    return hashlib.sha256(ast.dump(node, include_attributes=False).encode("utf-8")).hexdigest()
 
 
 def _assigned_top_names(stmt):
@@ -476,12 +484,8 @@ def _dedupe_imports(items):
 
 def _merge_node_summary(existing: _NodeSummary, incoming: _NodeSummary) -> _NodeSummary:
     """Conservatively union two conditional definitions sharing a name."""
-    combined_hash = hashlib.sha256(
-        (existing.ast_sha256 + ":" + incoming.ast_sha256).encode("utf-8")
-    ).hexdigest()
     return _NodeSummary(
         kind=existing.kind if existing.kind != "assign" else incoming.kind,
-        ast_sha256=combined_hash,
         refs=tuple(sorted(set(existing.refs) | set(incoming.refs))),
         attr_refs=tuple(sorted(set(existing.attr_refs) | set(incoming.attr_refs))),
         local_imports=_dedupe_imports([*existing.local_imports, *incoming.local_imports]),
@@ -490,6 +494,7 @@ def _merge_node_summary(existing: _NodeSummary, incoming: _NodeSummary) -> _Node
         autouse=existing.autouse or incoming.autouse,
         fixture_name=existing.fixture_name or incoming.fixture_name,
         methods=tuple(dict.fromkeys([*existing.methods, *incoming.methods])),
+        has_usefixtures=existing.has_usefixtures or incoming.has_usefixtures,
     )
 
 
@@ -534,6 +539,14 @@ def extract_file_summary(content: bytes, sha256: str) -> tuple[_FileSummary, int
     defs: dict[str, _NodeSummary] = {}
     classes: dict[str, tuple[str, ...]] = {}
 
+    has_future_annotations = any(
+        isinstance(stmt, ast.ImportFrom)
+        and stmt.module == "__future__"
+        and stmt.level == 0
+        and any(alias.name == "annotations" for alias in stmt.names)
+        for stmt in tree.body
+    )
+
     _collect_expr_and_stmts(
         tree.body,
         refs=mod_refs,
@@ -542,6 +555,7 @@ def extract_file_summary(content: bytes, sha256: str) -> tuple[_FileSummary, int
         skip_nested_defs=True,
         skip_type_checking=True,
         skip_main_guard=True,
+        skip_undecorated_func_annotations=has_future_annotations,
     )
 
     top_stmts = []
@@ -585,6 +599,7 @@ def extract_file_summary(content: bytes, sha256: str) -> tuple[_FileSummary, int
             imports=cls_imports,
             skip_nested_defs=True,
             skip_type_checking=True,
+            skip_undecorated_func_annotations=has_future_annotations,
         )
         _, _, _, cls_usefix = _fixture_info(cls_stmt.decorator_list)
         combined_usefix = (*parent_usefix, *cls_usefix)
@@ -612,7 +627,6 @@ def extract_file_summary(content: bytes, sha256: str) -> tuple[_FileSummary, int
                     qname,
                     _NodeSummary(
                         kind="method",
-                        ast_sha256=_ast_hash(member),
                         refs=tuple(sorted(m_refs)),
                         attr_refs=tuple(sorted(m_attrs)),
                         local_imports=_dedupe_imports(m_imports),
@@ -620,6 +634,7 @@ def extract_file_summary(content: bytes, sha256: str) -> tuple[_FileSummary, int
                         is_fixture=is_fix,
                         autouse=autouse,
                         fixture_name=fix_name or (member.name if is_fix else None),
+                        has_usefixtures=bool(combined_usefix or m_usefix),
                     ),
                 )
             elif isinstance(member, ast.ClassDef):
@@ -630,7 +645,6 @@ def extract_file_summary(content: bytes, sha256: str) -> tuple[_FileSummary, int
             cls_qname,
             _NodeSummary(
                 kind="class",
-                ast_sha256=_ast_hash(cls_stmt),
                 refs=tuple(sorted(cls_refs)),
                 attr_refs=tuple(sorted(cls_attrs)),
                 local_imports=_dedupe_imports(cls_imports),
@@ -639,6 +653,7 @@ def extract_file_summary(content: bytes, sha256: str) -> tuple[_FileSummary, int
                 autouse=False,
                 fixture_name=None,
                 methods=tuple(methods),
+                has_usefixtures=bool(combined_usefix),
             ),
         )
 
@@ -677,7 +692,6 @@ def extract_file_summary(content: bytes, sha256: str) -> tuple[_FileSummary, int
                     name,
                     _NodeSummary(
                         kind="assign",
-                        ast_sha256=_ast_hash(stmt),
                         refs=tuple(sorted(assign_refs)),
                         attr_refs=tuple(sorted(assign_attrs)),
                         local_imports=_dedupe_imports(assign_imports),
@@ -707,7 +721,6 @@ def extract_file_summary(content: bytes, sha256: str) -> tuple[_FileSummary, int
                 stmt.name,
                 _NodeSummary(
                     kind="function",
-                    ast_sha256=_ast_hash(stmt),
                     refs=tuple(sorted(fn_refs)),
                     attr_refs=tuple(sorted(fn_attrs)),
                     local_imports=_dedupe_imports(fn_imports),
@@ -715,6 +728,7 @@ def extract_file_summary(content: bytes, sha256: str) -> tuple[_FileSummary, int
                     is_fixture=is_fix,
                     autouse=autouse,
                     fixture_name=fix_name or (stmt.name if is_fix else None),
+                    has_usefixtures=bool(usefix),
                 ),
             )
             continue
@@ -724,7 +738,6 @@ def extract_file_summary(content: bytes, sha256: str) -> tuple[_FileSummary, int
 
     defs[MODULE_NODE] = _NodeSummary(
         kind="module",
-        ast_sha256=_ast_hash(tree),
         refs=tuple(sorted(mod_refs)),
         attr_refs=tuple(sorted(mod_attr_refs)),
         local_imports=(),
@@ -732,6 +745,7 @@ def extract_file_summary(content: bytes, sha256: str) -> tuple[_FileSummary, int
         is_fixture=False,
         autouse=False,
         fixture_name=None,
+        has_usefixtures=bool(mod_usefixtures),
     )
 
     return (
@@ -758,7 +772,6 @@ def _summary_to_json(summary: _FileSummary) -> dict:
         "defs": {
             name: {
                 "kind": node.kind,
-                "ast_sha256": node.ast_sha256,
                 "refs": list(node.refs),
                 "attr_refs": [list(c) for c in node.attr_refs],
                 "local_imports": list(node.local_imports),
@@ -767,6 +780,7 @@ def _summary_to_json(summary: _FileSummary) -> dict:
                 "autouse": node.autouse,
                 "fixture_name": node.fixture_name,
                 "methods": list(node.methods),
+                "has_usefixtures": node.has_usefixtures,
             }
             for name, node in summary.defs.items()
         },
@@ -840,9 +854,9 @@ def _summary_from_json(data: dict, expected_sha: str) -> _FileSummary | None:
             return None
         if (
             row.get("kind") not in ("module", "function", "class", "method", "assign")
-            or type(row.get("ast_sha256")) is not str
             or type(row.get("is_fixture")) is not bool
             or type(row.get("autouse")) is not bool
+            or type(row.get("has_usefixtures")) is not bool
             or (row.get("fixture_name") is not None and type(row.get("fixture_name")) is not str)
         ):
             return None
@@ -867,7 +881,6 @@ def _summary_from_json(data: dict, expected_sha: str) -> _FileSummary | None:
             attr_refs.append(c)
         defs[name] = _NodeSummary(
             kind=row["kind"],
-            ast_sha256=row["ast_sha256"],
             refs=refs,
             attr_refs=tuple(attr_refs),
             local_imports=local_imports,
@@ -876,6 +889,7 @@ def _summary_from_json(data: dict, expected_sha: str) -> _FileSummary | None:
             autouse=row["autouse"],
             fixture_name=row["fixture_name"],
             methods=methods,
+            has_usefixtures=row["has_usefixtures"],
         )
     if MODULE_NODE not in defs:
         return None
@@ -1123,6 +1137,17 @@ def parse_config(
             cache=item_cache,
         )
 
+    python_functions: list[str] = ["test_*"]
+    for suite in suites:
+        ini = suite.ini_options or {}
+        pyfuncs = ini.get("python_functions", [])
+        if isinstance(pyfuncs, str):
+            pyfuncs = pyfuncs.split()
+        if isinstance(pyfuncs, list):
+            for pat in pyfuncs:
+                if type(pat) is str and pat and pat not in python_functions:
+                    python_functions.append(pat)
+
     return DepGraphConfig(
         enabled=True,
         default_scoped=default_scoped,
@@ -1131,6 +1156,7 @@ def parse_config(
         cache=cache,
         edges=edges,
         overrides=overrides,
+        python_functions=tuple(python_functions),
     )
 
 
@@ -1164,8 +1190,35 @@ class DependencyGraph:
         self._distributions = distributions
         self._summaries: dict[str, _FileSummary] = {}
         self._pending_cache_writes: dict[str, _FileSummary] = {}
+        self._excluded_memo: dict[str, tuple[bool, bool]] = {}
+        self._symlink_cache: dict[str, tuple[str, ...] | None] = {}
         self._module_cache: dict[tuple[str, str | None], str | None] = {}
+        self._package_init_cache: dict[str, tuple[str, ...]] = {}
+        self._package_of_cache: dict[str, str] = {}
         self._file_to_module: dict[str, tuple[str, bool] | None] = {}
+        self._symbol_cache: dict[tuple[str, str], tuple[tuple[str, str], ...]] = {}
+        self._top_imports_cache: dict[
+            str,
+            tuple[
+                tuple[tuple[str, str], ...], dict[str, tuple[tuple[str, str], ...]], dict[str, str]
+            ],
+        ] = {}
+        self._conftest_dir_cache: dict[str, tuple[str, ...]] = {}
+        self._fixture_index_cache: dict[
+            str,
+            tuple[dict[str, list[tuple[str, str]]], tuple[tuple[str, str], ...], tuple[str, ...]],
+        ] = {}
+        self._static_neighbors_cache: dict[
+            tuple[str, str], tuple[tuple[tuple[str, str], ...], tuple[str, ...]]
+        ] = {}
+        self._static_closure_cache: dict[tuple[str, str], _StaticClosure | None] = {}
+        self._file_union_cache: dict[str, ResolvedScope] = {}
+        self._item_scope_cache: dict[tuple[str, tuple[str, ...]], ResolvedScope] = {}
+        self._test_entry_cache: dict[str, frozenset[tuple[str, str]]] = {}
+        self._python_root_prefixes = tuple("" if r == "." else r + "/" for r in config.python_roots)
+        self._python_root_parts = tuple(
+            () if r == "." else tuple(r.split("/")) for r in config.python_roots
+        )
         self._owner_maps: dict[str, dict[str, str]] = {}
         self._override_by_owner: dict[str, dict[str, tuple[int, OverrideSpec]]] = {}
         self._closure_cache: dict[tuple[str, tuple[str, ...]], tuple[tuple[str, ...], dict]] = {}
@@ -1181,13 +1234,20 @@ class DependencyGraph:
                     ov,
                 )
 
+    def _safe_symlink_chain(self, filename: str) -> tuple[str, ...] | None:
+        if filename in self._symlink_cache:
+            return self._symlink_cache[filename]
+        chain = _follow_safe_symlink_chain(self.root, filename, self.excluded, self._excluded_memo)
+        result = None if chain is None else tuple(chain)
+        self._symlink_cache[filename] = result
+        return result
+
     def _module_info_for_file(self, filename: str) -> tuple[str, bool] | None:
         if filename in self._file_to_module:
             return self._file_to_module[filename]
-        file_parts = PurePosixPath(filename).parts
+        file_parts = tuple(filename.split("/"))
         info = None
-        for py_root in self.config.python_roots:
-            root_parts = () if py_root == "." else PurePosixPath(py_root).parts
+        for root_parts in self._python_root_parts:
             if root_parts and file_parts[: len(root_parts)] != root_parts:
                 continue
             rel_parts = file_parts[len(root_parts) :]
@@ -1238,7 +1298,7 @@ class DependencyGraph:
     def summary(self, filename: str) -> _FileSummary | None:
         if filename in self._summaries:
             return self._summaries[filename]
-        chain = _follow_safe_symlink_chain(self.root, filename, self.excluded)
+        chain = self._safe_symlink_chain(filename)
         if chain is None:
             return None
         read_name = chain[-1]
@@ -1283,25 +1343,31 @@ class DependencyGraph:
         return parsed
 
     def _package_of(self, filename: str) -> str:
+        cached = self._package_of_cache.get(filename)
+        if cached is not None:
+            return cached
         info = self._module_info_for_file(filename)
         if info is not None:
             mod_name, is_pkg = info
-            if is_pkg:
-                return mod_name
-            return mod_name.rpartition(".")[0]
-        parts = PurePosixPath(filename).parts
+            result = mod_name if is_pkg else mod_name.rpartition(".")[0]
+            self._package_of_cache[filename] = result
+            return result
+        parts = filename.split("/")
         if len(parts) <= 1:
+            self._package_of_cache[filename] = ""
             return ""
-        parent_parts = list(parts[:-1])
+        parent_parts = parts[:-1]
         pkg = []
         for idx in range(len(parent_parts), 0, -1):
-            candidate = PurePosixPath(*parent_parts[:idx], "__init__.py").as_posix()
-            if _follow_safe_symlink_chain(self.root, candidate, self.excluded) is not None:
+            candidate = "/".join((*parent_parts[:idx], "__init__.py"))
+            if self._safe_symlink_chain(candidate) is not None:
                 pkg.append(parent_parts[idx - 1])
             else:
                 break
         pkg.reverse()
-        return ".".join(pkg)
+        result = ".".join(pkg)
+        self._package_of_cache[filename] = result
+        return result
 
     def _resolve_import_module_name(self, importing_file: str, module: str, level: int) -> str:
         if level == 0:
@@ -1323,48 +1389,52 @@ class DependencyGraph:
     ) -> str | None:
         if not mod_name:
             return None
-        parts = mod_name.split(".")
-        if not all(p.isidentifier() for p in parts):
-            return None
         imp_dir = (
-            PurePosixPath(importing_file).parent.as_posix()
-            if importing_file is not None and len(parts) == 1
+            (posixpath.dirname(importing_file) or ".")
+            if importing_file is not None and "." not in mod_name
             else None
         )
         cache_key = (mod_name, imp_dir)
         if cache_key in self._module_cache:
             return self._module_cache[cache_key]
 
+        parts = mod_name.split(".")
+        if not all(p.isidentifier() for p in parts):
+            self._module_cache[cache_key] = None
+            return None
+
+        rel_mod = "/".join(parts)
         found = None
-        for py_root in self.config.python_roots:
-            root_parts = () if py_root == "." else PurePosixPath(py_root).parts
-            pkg_cand = PurePosixPath(*root_parts, *parts, "__init__.py").as_posix()
-            if _follow_safe_symlink_chain(self.root, pkg_cand, self.excluded) is not None:
+        for prefix in self._python_root_prefixes:
+            pkg_cand = f"{prefix}{rel_mod}/__init__.py"
+            if self._safe_symlink_chain(pkg_cand) is not None:
                 found = pkg_cand
                 break
-            mod_cand = PurePosixPath(*root_parts, *parts[:-1], f"{parts[-1]}.py").as_posix()
-            if _follow_safe_symlink_chain(self.root, mod_cand, self.excluded) is not None:
+            mod_cand = f"{prefix}{rel_mod}.py"
+            if self._safe_symlink_chain(mod_cand) is not None:
                 found = mod_cand
                 break
 
         # Sibling fallback for non-package test directories (matches pytest prepend mode).
         if found is None and imp_dir is not None and imp_dir != ".":
-            parent = PurePosixPath(imp_dir)
-            init_file = (parent / "__init__.py").as_posix()
+            init_file = f"{imp_dir}/__init__.py"
             if not (self.root / init_file).is_file():
                 for cand in (
-                    (parent / mod_name / "__init__.py").as_posix(),
-                    (parent / f"{mod_name}.py").as_posix(),
+                    f"{imp_dir}/{mod_name}/__init__.py",
+                    f"{imp_dir}/{mod_name}.py",
                 ):
-                    if _follow_safe_symlink_chain(self.root, cand, self.excluded) is not None:
+                    if self._safe_symlink_chain(cand) is not None:
                         found = cand
                         break
 
         self._module_cache[cache_key] = found
         return found
 
-    def _package_init_files(self, mod_name: str) -> list[str]:
+    def _package_init_files(self, mod_name: str) -> tuple[str, ...]:
         """Return every ancestor package __init__.py file for mod_name."""
+        cached = self._package_init_cache.get(mod_name)
+        if cached is not None:
+            return cached
         files = []
         parts = mod_name.split(".")
         for depth in range(1, len(parts)):
@@ -1372,11 +1442,17 @@ class DependencyGraph:
             target = self._resolve_module_file(prefix)
             if target is not None and (target.endswith("/__init__.py") or target == "__init__.py"):
                 files.append(target)
-        return files
+        result = tuple(files)
+        self._package_init_cache[mod_name] = result
+        return result
 
-    def _ancestor_conftests(self, filename: str) -> list[str]:
+    def _ancestor_conftests(self, filename: str) -> tuple[str, ...]:
         if not self.config.include_conftest:
-            return []
+            return ()
+        parent_dir = posixpath.dirname(filename)
+        cached = self._conftest_dir_cache.get(parent_dir)
+        if cached is not None:
+            return cached
         found = []
         for parent in (self.root / filename).parents:
             if not parent.is_relative_to(self.root):
@@ -1384,24 +1460,35 @@ class DependencyGraph:
             conftest = parent / "conftest.py"
             if conftest.exists():
                 rel = conftest.relative_to(self.root).as_posix()
-                if _follow_safe_symlink_chain(self.root, rel, self.excluded) is not None:
+                if self._safe_symlink_chain(rel) is not None:
                     found.append(rel)
         found.reverse()
-        return found
+        result = tuple(found)
+        self._conftest_dir_cache[parent_dir] = result
+        return result
 
     def _resolve_symbol(
         self, target_file: str, symbol: str, *, _hops: int = 0
-    ) -> list[tuple[str, str]]:
+    ) -> tuple[tuple[str, str], ...]:
         """Resolve symbol inside target_file, following re-exports and submodules."""
+        if _hops == 0:
+            cached = self._symbol_cache.get((target_file, symbol))
+            if cached is not None:
+                return cached
         if _hops > MAX_REEXPORT_HOPS:
-            return [(target_file, MODULE_NODE)]
+            return ((target_file, MODULE_NODE),)
         summ = self.summary(target_file)
         if summ is None:
-            return []
+            if _hops == 0:
+                self._symbol_cache[(target_file, symbol)] = ()
+            return ()
         results: list[tuple[str, str]] = [(target_file, MODULE_NODE)]
         if symbol in summ.defs:
             results.append((target_file, symbol))
-            return results
+            out = tuple(results)
+            if _hops == 0:
+                self._symbol_cache[(target_file, symbol)] = out
+            return out
         info = self._module_info_for_file(target_file)
         if info is not None and info[1]:
             sub_mod = f"{info[0]}.{symbol}"
@@ -1427,9 +1514,15 @@ class DependencyGraph:
                     mod_file = self._resolve_module_file(imp["module"], importing_file=target_file)
                     if mod_file is not None:
                         results.append((mod_file, MODULE_NODE))
-                return results
+                out = tuple(results)
+                if _hops == 0:
+                    self._symbol_cache[(target_file, symbol)] = out
+                return out
         if len(results) > 1:
-            return results
+            out = tuple(results)
+            if _hops == 0:
+                self._symbol_cache[(target_file, symbol)] = out
+            return out
         for imp in summ.top_imports:
             if imp["kind"] == "from" and imp["name"] == "*":
                 full = self._resolve_import_module_name(target_file, imp["module"], imp["level"])
@@ -1441,12 +1534,32 @@ class DependencyGraph:
                         or (sub_summ.all_exports is not None and symbol in sub_summ.all_exports)
                     ):
                         results.extend(self._resolve_symbol(mod_file, symbol, _hops=_hops + 1))
-        return results
+        out = tuple(results)
+        if _hops == 0:
+            self._symbol_cache[(target_file, symbol)] = out
+        return out
+
+    def _top_import_bindings(
+        self, filename: str, summ: _FileSummary
+    ) -> tuple[tuple[tuple[str, str], ...], dict[str, tuple[tuple[str, str], ...]], dict[str, str]]:
+        cached = self._top_imports_cache.get(filename)
+        if cached is not None:
+            return cached
+        edges, sym_bindings, mod_bindings = self._import_edges_and_bindings(
+            filename, summ.top_imports
+        )
+        result = (
+            tuple(dict.fromkeys(edges)),
+            {k: tuple(v) for k, v in sym_bindings.items()},
+            mod_bindings,
+        )
+        self._top_imports_cache[filename] = result
+        return result
 
     def _import_edges_and_bindings(self, filename: str, imports: tuple[dict, ...]):
         """Return (immediate_node_edges, symbol_bindings, module_bindings) for a set of imports."""
         edges: list[tuple[str, str]] = []
-        sym_bindings: dict[str, list[tuple[str, str]]] = {}
+        sym_bindings: dict[str, tuple[tuple[str, str], ...]] = {}
         mod_bindings: dict[str, str] = {}
 
         for imp in imports:
@@ -1510,8 +1623,11 @@ class DependencyGraph:
 
     def _fixture_index(
         self, test_file: str
-    ) -> tuple[dict[str, list[tuple[str, str]]], list[tuple[str, str]], list[str]]:
+    ) -> tuple[dict[str, list[tuple[str, str]]], tuple[tuple[str, str], ...], tuple[str, ...]]:
         """Build fixture lookup for test_file from ancestor conftests, pytest_plugins, and test_file."""
+        cached = self._fixture_index_cache.get(test_file)
+        if cached is not None:
+            return cached
         conftests = self._ancestor_conftests(test_file)
         plugin_files: list[str] = []
         plugin_seen: set[str] = set()
@@ -1572,54 +1688,65 @@ class DependencyGraph:
                             by_name.setdefault(reg_name, []).append((tgt_file, tgt_def))
                             if tgt_node.autouse:
                                 autouse_nodes.append((tgt_file, tgt_def))
-        return by_name, autouse_nodes, [*conftests, *plugin_files]
+        result = (by_name, tuple(autouse_nodes), (*conftests, *plugin_files))
+        self._fixture_index_cache[test_file] = result
+        return result
 
-    def _neighbors(
-        self,
-        node: tuple[str, str],
-        *,
-        fixture_map: dict[str, list[tuple[str, str]]] | None = None,
-        extra_edges: dict[tuple[str, str], tuple[str, ...]] | None = None,
-    ) -> tuple[list[tuple[str, str]], list[str]]:
-        """Return (python_node_neighbors, raw_non_python_inputs) for one node."""
+    def _edge_targets(
+        self, targets: tuple[str, ...], py_neighbors: list[tuple[str, str]], raw_inputs: list[str]
+    ) -> None:
+        for tgt in targets:
+            if "::" in tgt:
+                tgt_file, tgt_def = parse_node_ref(tgt, "edge")
+                if self._safe_symlink_chain(tgt_file) is None:
+                    raise DeclarationError(
+                        f"dependency_graph edge target is missing or excluded: {tgt}"
+                    )
+                py_neighbors.append((tgt_file, tgt_def))
+            elif (
+                tgt.endswith(".py")
+                and canonical_path(tgt)
+                and self._safe_symlink_chain(tgt) is not None
+            ):
+                py_neighbors.append((tgt, MODULE_NODE))
+            else:
+                raw_inputs.append(tgt)
+
+    def _static_neighbors(
+        self, node: tuple[str, str]
+    ) -> tuple[tuple[tuple[str, str], ...], tuple[str, ...]]:
+        """Cached test-independent outgoing edges (config edges + AST/import edges) for one node."""
+        cached = self._static_neighbors_cache.get(node)
+        if cached is not None:
+            return cached
         filename, def_name = node
-        summ = self.summary(filename)
         py_neighbors: list[tuple[str, str]] = []
         raw_inputs: list[str] = []
 
-        for edge_map in (self.config.edges, extra_edges or {}):
-            for tgt in edge_map.get(node, ()):
-                if "::" in tgt:
-                    tgt_file, tgt_def = parse_node_ref(tgt, "edge")
-                    if _follow_safe_symlink_chain(self.root, tgt_file, self.excluded) is None:
-                        raise DeclarationError(
-                            f"dependency_graph edge target is missing or excluded: {tgt}"
-                        )
-                    py_neighbors.append((tgt_file, tgt_def))
-                elif (
-                    tgt.endswith(".py")
-                    and canonical_path(tgt)
-                    and _follow_safe_symlink_chain(self.root, tgt, self.excluded) is not None
-                ):
-                    py_neighbors.append((tgt, MODULE_NODE))
-                else:
-                    raw_inputs.append(tgt)
+        cfg_edges = self.config.edges.get(node)
+        if cfg_edges:
+            self._edge_targets(cfg_edges, py_neighbors, raw_inputs)
 
+        summ = self.summary(filename)
         if summ is None:
-            return py_neighbors, raw_inputs
+            result = (tuple(dict.fromkeys(py_neighbors)), tuple(dict.fromkeys(raw_inputs)))
+            self._static_neighbors_cache[node] = result
+            return result
 
         if def_name != MODULE_NODE:
             py_neighbors.append((filename, MODULE_NODE))
 
         node_summ = summ.defs.get(def_name)
         if node_summ is None:
-            return py_neighbors, raw_inputs
+            result = (tuple(dict.fromkeys(py_neighbors)), tuple(dict.fromkeys(raw_inputs)))
+            self._static_neighbors_cache[node] = result
+            return result
 
-        top_edges, top_syms, top_mods = self._import_edges_and_bindings(filename, summ.top_imports)
+        top_edges, top_syms, top_mods = self._top_import_bindings(filename, summ)
         if def_name == MODULE_NODE:
             py_neighbors.extend(top_edges)
 
-        loc_syms: dict[str, list[tuple[str, str]]] = {}
+        loc_syms: dict[str, tuple[tuple[str, str], ...]] = {}
         loc_mods: dict[str, str] = {}
         if node_summ.local_imports:
             loc_edges, loc_syms, loc_mods = self._import_edges_and_bindings(
@@ -1627,8 +1754,8 @@ class DependencyGraph:
             )
             py_neighbors.extend(loc_edges)
 
-        sym_bindings = {**top_syms, **loc_syms}
-        mod_bindings = {**top_mods, **loc_mods}
+        sym_bindings = {**top_syms, **loc_syms} if loc_syms else top_syms
+        mod_bindings = {**top_mods, **loc_mods} if loc_mods else top_mods
 
         if node_summ.kind == "class":
             for method_qname in node_summ.methods:
@@ -1703,7 +1830,97 @@ class DependencyGraph:
                 if cand in summ.defs:
                     py_neighbors.append((filename, cand))
 
-        if fixture_map and node_summ.fixture_params:
+        result = (tuple(dict.fromkeys(py_neighbors)), tuple(dict.fromkeys(raw_inputs)))
+        self._static_neighbors_cache[node] = result
+        return result
+
+    def _matches_test_function(self, short_name: str) -> bool:
+        if short_name.startswith("test"):
+            return True
+        return any(
+            short_name.startswith(pat) or fnmatch.fnmatchcase(short_name, pat)
+            for pat in self.config.python_functions
+        )
+
+    def _test_entry_nodes(self, test_file: str) -> frozenset[tuple[str, str]]:
+        """Imported or assigned aliases in test_file whose names match pytest test patterns."""
+        cached = self._test_entry_cache.get(test_file)
+        if cached is not None:
+            return cached
+        summ = self.summary(test_file)
+        if summ is None:
+            self._test_entry_cache[test_file] = frozenset()
+            return frozenset()
+        entries: set[tuple[str, str]] = set()
+        _, top_syms, _ = self._top_import_bindings(test_file, summ)
+        for alias, targets in top_syms.items():
+            if self._matches_test_function(alias):
+                for tf, td in targets:
+                    if td != MODULE_NODE:
+                        entries.add((tf, td))
+        for def_name, node_summ in summ.defs.items():
+            if node_summ.kind == "assign" and self._matches_test_function(def_name):
+                nbrs, _ = self._static_neighbors((test_file, def_name))
+                for tf, td in nbrs:
+                    if td != MODULE_NODE:
+                        entries.add((tf, td))
+        result = frozenset(entries)
+        self._test_entry_cache[test_file] = result
+        return result
+
+    def _may_use_fixtures(self, node: tuple[str, str]) -> bool:
+        filename, def_name = node
+        summ = self.summary(filename)
+        if summ is None:
+            return False
+        node_summ = summ.defs.get(def_name)
+        if node_summ is None:
+            return False
+        if node_summ.is_fixture or node_summ.has_usefixtures:
+            return True
+        if not node_summ.fixture_params:
+            return False
+        short = def_name.rsplit(".", 1)[-1]
+        return self._matches_test_function(short)
+
+    def _neighbors(
+        self,
+        node: tuple[str, str],
+        *,
+        test_file: str | None = None,
+        fixture_map: dict[str, list[tuple[str, str]]] | None = None,
+        extra_edges: dict[tuple[str, str], tuple[str, ...]] | None = None,
+        test_entry_nodes: frozenset[tuple[str, str]] = frozenset(),
+    ) -> tuple[list[tuple[str, str]] | tuple[tuple[str, str], ...], list[str] | tuple[str, ...]]:
+        """Return (python_node_neighbors, raw_non_python_inputs) for one node."""
+        static_py, static_raw = self._static_neighbors(node)
+        extra_targets = extra_edges.get(node) if extra_edges else None
+        filename, def_name = node
+        want_fixtures = False
+        node_summ = None
+        if fixture_map:
+            summ = self.summary(filename)
+            if summ is not None:
+                node_summ = summ.defs.get(def_name)
+                if node_summ is not None and node_summ.fixture_params:
+                    if (
+                        filename == test_file
+                        or node in test_entry_nodes
+                        or node_summ.is_fixture
+                        or node_summ.has_usefixtures
+                        or self._matches_test_function(def_name.rsplit(".", 1)[-1])
+                    ):
+                        want_fixtures = True
+
+        if not extra_targets and not want_fixtures:
+            return static_py, static_raw
+
+        py_neighbors = list(static_py)
+        raw_inputs = list(static_raw)
+        if extra_targets:
+            self._edge_targets(extra_targets, py_neighbors, raw_inputs)
+
+        if want_fixtures and node_summ is not None and fixture_map is not None:
             current_cls = def_name.rsplit(".", 1)[0] if "." in def_name else None
             for fname in node_summ.fixture_params:
                 candidates = fixture_map.get(fname)
@@ -1729,6 +1946,103 @@ class DependencyGraph:
 
         return py_neighbors, raw_inputs
 
+    def _compute_static_closure(self, start: tuple[str, str]) -> _StaticClosure | None:
+        """Memoize reachable files/raw edges for pure-static subgraphs via iterative Tarjan SCC."""
+        if start in self._static_closure_cache:
+            return self._static_closure_cache[start]
+        if self._may_use_fixtures(start):
+            self._static_closure_cache[start] = None
+            return None
+
+        index_counter = 0
+        indices: dict[tuple[str, str], int] = {}
+        lowlink: dict[tuple[str, str], int] = {}
+        on_stack: set[tuple[str, str]] = set()
+        tarjan_stack: list[tuple[str, str]] = []
+        call_stack: list[list] = []
+
+        def enter(u: tuple[str, str]) -> None:
+            nonlocal index_counter
+            if len(indices) >= MAX_CLOSURE_NODES:
+                raise DeclarationError(
+                    f"dependency graph closure exceeds {MAX_CLOSURE_NODES} nodes"
+                )
+            indices[u] = lowlink[u] = index_counter
+            index_counter += 1
+            tarjan_stack.append(u)
+            on_stack.add(u)
+            py_neighbors, _ = self._static_neighbors(u)
+            call_stack.append([u, 0, py_neighbors])
+
+        enter(start)
+        while call_stack:
+            frame = call_stack[-1]
+            u = frame[0]
+            idx = frame[1]
+            neighbors = frame[2]
+            if idx < len(neighbors):
+                v = neighbors[idx]
+                frame[1] = idx + 1
+                if v in self._static_closure_cache:
+                    continue
+                if v not in indices:
+                    if self._may_use_fixtures(v):
+                        self._static_closure_cache[v] = None
+                        continue
+                    enter(v)
+                elif v in on_stack:
+                    if indices[v] < lowlink[u]:
+                        lowlink[u] = indices[v]
+            else:
+                call_stack.pop()
+                if call_stack:
+                    parent = call_stack[-1][0]
+                    if lowlink[u] < lowlink[parent]:
+                        lowlink[parent] = lowlink[u]
+                if lowlink[u] == indices[u]:
+                    scc: list[tuple[str, str]] = []
+                    while True:
+                        member = tarjan_stack.pop()
+                        on_stack.remove(member)
+                        scc.append(member)
+                        if member == u:
+                            break
+                    scc_set = set(scc)
+                    pure = True
+                    files_set: set[str] = set()
+                    raw_set: set[str] = set()
+                    for member in scc:
+                        chain = self._safe_symlink_chain(member[0])
+                        if chain is not None:
+                            files_set.update(chain)
+                        m_neighbors, m_raw = self._static_neighbors(member)
+                        if m_raw:
+                            raw_set.update(m_raw)
+                        for nbr in m_neighbors:
+                            if nbr in scc_set:
+                                continue
+                            nbr_cl = self._static_closure_cache.get(nbr)
+                            if nbr_cl is None:
+                                pure = False
+                                break
+                            files_set.update(nbr_cl.files)
+                            if nbr_cl.raw_inputs:
+                                raw_set.update(nbr_cl.raw_inputs)
+                        if not pure:
+                            break
+                    if pure:
+                        if len(files_set) > MAX_INPUT_PATHS:
+                            raise DeclarationError("effective declaration exceeds 100000 paths")
+                        result_obj: _StaticClosure | None = _StaticClosure(
+                            frozenset(files_set), frozenset(raw_set)
+                        )
+                    else:
+                        result_obj = None
+                    for member in scc:
+                        self._static_closure_cache[member] = result_obj
+
+        return self._static_closure_cache[start]
+
     def compute_closure(
         self,
         test_file: str,
@@ -1744,10 +2058,16 @@ class DependencyGraph:
 
         fixture_map, autouse_nodes, support_files = self._fixture_index(test_file)
 
+        test_entry_nodes = self._test_entry_nodes(test_file)
+
         seeds: list[tuple[str, str]] = [(test_file, MODULE_NODE)]
         for def_name in start_defs:
             if (test_file, def_name) not in seeds:
                 seeds.append((test_file, def_name))
+        if MODULE_NODE in start_defs:
+            for ten in sorted(test_entry_nodes):
+                if ten not in seeds:
+                    seeds.append(ten)
         for sf in support_files:
             if (sf, MODULE_NODE) not in seeds:
                 seeds.append((sf, MODULE_NODE))
@@ -1767,19 +2087,36 @@ class DependencyGraph:
         files: set[str] = {test_file}
         file_origin: dict[str, tuple[str, str]] = {test_file: (test_file, MODULE_NODE)}
         raw_extra_inputs: list[tuple[str, tuple[str, str]]] = []
+        can_shortcut = not record_paths
+        blocked_files = {test_file}
+        if extra_edges:
+            blocked_files.update(k[0] for k in extra_edges)
+        if test_entry_nodes:
+            blocked_files.update(n[0] for n in test_entry_nodes)
 
         while queue:
             current = queue.popleft()
             cur_file = current[0]
+            if can_shortcut and cur_file not in blocked_files:
+                cl = self._compute_static_closure(current)
+                if cl is not None and cl.files.isdisjoint(blocked_files):
+                    files.update(cl.files)
+                    for raw_item in cl.raw_inputs:
+                        raw_extra_inputs.append((raw_item, current))
+                    continue
             if cur_file not in files:
-                chain = _follow_safe_symlink_chain(self.root, cur_file, self.excluded)
+                chain = self._safe_symlink_chain(cur_file)
                 if chain is not None:
                     for link_or_target in chain:
                         if link_or_target not in files:
                             files.add(link_or_target)
                             file_origin[link_or_target] = current
             neighbors, raw_inputs = self._neighbors(
-                current, fixture_map=fixture_map, extra_edges=extra_edges
+                current,
+                test_file=test_file,
+                fixture_map=fixture_map,
+                extra_edges=extra_edges,
+                test_entry_nodes=test_entry_nodes,
             )
             for raw_item in raw_inputs:
                 raw_extra_inputs.append((raw_item, current))
@@ -1794,7 +2131,11 @@ class DependencyGraph:
                     queue.append(nxt)
 
         if raw_extra_inputs:
+            seen_raw: set[str] = set()
             for raw_item, source_node in raw_extra_inputs:
+                if raw_item in seen_raw:
+                    continue
+                seen_raw.add(raw_item)
                 for expanded_path in self._expanded([raw_item], "dependency_graph edge"):
                     if expanded_path not in files:
                         files.add(expanded_path)
@@ -2028,7 +2369,7 @@ class DependencyGraph:
             for tgt in targets_list:
                 if "::" in tgt:
                     f, _ = parse_node_ref(tgt, "override edge")
-                    chain = _follow_safe_symlink_chain(self.root, f, self.excluded)
+                    chain = self._safe_symlink_chain(f)
                     if chain is None:
                         raise DeclarationError(
                             f"dependency_graph override edge target is missing or excluded: {tgt}"
@@ -2073,6 +2414,9 @@ class DependencyGraph:
         record_paths: bool = False,
     ) -> tuple[ResolvedScope, dict[str, list[str]]]:
         """Resolve discovered inputs and override fields for a single collected item."""
+        cache_key = (filename, tuple(owners))
+        if not record_paths and cache_key in self._item_scope_cache:
+            return self._item_scope_cache[cache_key], {}
         targets = self.item_targets(filename, owners)
         inputs: set[str] = {filename}
         absent: set[str] = set()
@@ -2141,22 +2485,24 @@ class DependencyGraph:
         if len(inputs) + len(absent) > MAX_INPUT_PATHS:
             raise DeclarationError("effective declaration exceeds 100000 paths")
 
-        return (
-            ResolvedScope(
-                inputs=tuple(sorted(inputs)),
-                absent=tuple(sorted(absent)),
-                distributions=tuple(sorted(dists)),
-                env=tuple(sorted(env)),
-                tools=tuple(sorted(tools)),
-                cache=cache,
-            ),
-            provenance or {},
+        scope = ResolvedScope(
+            inputs=tuple(sorted(inputs)),
+            absent=tuple(sorted(absent)),
+            distributions=tuple(sorted(dists)),
+            env=tuple(sorted(env)),
+            tools=tuple(sorted(tools)),
+            cache=cache,
         )
+        if not record_paths:
+            self._item_scope_cache[cache_key] = scope
+        return scope, provenance or {}
 
     def resolve_file_union(
         self, filename: str, *, record_paths: bool = False
     ) -> tuple[ResolvedScope, dict[str, list[str]]]:
         """Union of discovered scopes across all definitions in filename (for collection/pool)."""
+        if not record_paths and filename in self._file_union_cache:
+            return self._file_union_cache[filename], {}
         summ = self.summary(filename)
         all_defs = (
             tuple(sorted(k for k in summ.defs if k != MODULE_NODE)) if summ is not None else ()
@@ -2235,8 +2581,11 @@ class DependencyGraph:
                 if eff_discover:
                     active_defs.append(d)
             if active_defs or file_discover is not False:
-                # Also seed any extra_edges owners (e.g. class overrides) that might not be in active_defs.
-                seeds = list(active_defs) if active_defs else [MODULE_NODE]
+                # Also seed <module> (when file discovery is active) and any extra_edges owners
+                # so imported test aliases and class overrides stay inside the pool superset.
+                seeds = ([MODULE_NODE] if file_discover is not False else []) + [
+                    d for d in active_defs if d != MODULE_NODE
+                ]
                 for _, owner_def in extra_edges:
                     if owner_def not in seeds:
                         seeds.append(owner_def)
@@ -2261,17 +2610,17 @@ class DependencyGraph:
         if len(inputs) + len(absent) > MAX_INPUT_PATHS:
             raise DeclarationError("effective declaration exceeds 100000 paths")
 
-        return (
-            ResolvedScope(
-                inputs=tuple(sorted(inputs)),
-                absent=tuple(sorted(absent)),
-                distributions=tuple(sorted(dists)),
-                env=tuple(sorted(env)),
-                tools=tuple(sorted(tools)),
-                cache=cache,
-            ),
-            provenance or {},
+        scope = ResolvedScope(
+            inputs=tuple(sorted(inputs)),
+            absent=tuple(sorted(absent)),
+            distributions=tuple(sorted(dists)),
+            env=tuple(sorted(env)),
+            tools=tuple(sorted(tools)),
+            cache=cache,
         )
+        if not record_paths:
+            self._file_union_cache[filename] = scope
+        return scope, provenance or {}
 
     def ordinary_routing_for_files(self, files: list[str]) -> dict:
         """Compact per-file/owner routing metadata for ordinary_main mixed-file filtering."""
@@ -2296,7 +2645,7 @@ class DependencyGraph:
     def explain(self, target: str) -> dict:
         """Explain discovered dependencies and provenance paths for a file or file::def."""
         filename, def_name = parse_node_ref(target, "deps target", allow_file_only=True)
-        if _follow_safe_symlink_chain(self.root, filename, self.excluded) is None:
+        if self._safe_symlink_chain(filename) is None:
             raise DeclarationError(
                 f"dependency target file does not exist or is excluded: {filename}"
             )

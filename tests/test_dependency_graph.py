@@ -1402,3 +1402,500 @@ def test_relative_import_inside_sibling_package():
     res = controller.run(tmp_path, cache_dir=cache)
     assert res["status"] == "passed", res
     assert res["units"][0]["route"] == "scoped"
+
+
+def test_memoized_static_closure_matches_full_bfs_and_bounds_work(tmp_path, monkeypatch):
+    """Static SCC memoization matches record_paths=True BFS across cycles, edges, and fixtures,
+    avoids false fixture edges on production parameters, and resolves shared modules once."""
+    _write(
+        tmp_path,
+        "pyproject.toml",
+        """\
+[tool.pytest.ini_options]
+pythonpath = ["."]
+
+[tool.pytest_telescope]
+test_roots = ["tests"]
+
+[tool.pytest_telescope.dependency_graph.edges]
+"pkg/cycle_b.py::step_b" = ["data/shared.txt"]
+""",
+    )
+    _write(tmp_path, "data/shared.txt", "shared\n")
+    _write(tmp_path, "data/fixture_only.txt", "fixture-only\n")
+    _write(tmp_path, "pkg/__init__.py", "")
+    # Mutual cycle A <-> B, plus a production parameter named `my_fx` that must NOT bind to test fixture `my_fx`.
+    _write(
+        tmp_path,
+        "pkg/cycle_a.py",
+        """\
+from pkg import cycle_b
+
+def step_a(my_fx):
+    return cycle_b.step_b(my_fx)
+""",
+    )
+    _write(
+        tmp_path,
+        "pkg/cycle_b.py",
+        """\
+from pkg import cycle_a, leaf
+
+def step_b(val):
+    if val < 0:
+        return cycle_a.step_a(0)
+    return leaf.get_val()
+""",
+    )
+    _write(tmp_path, "pkg/leaf.py", "def get_val():\n    return 42\n")
+    _write(tmp_path, "pkg/fx_dep.py", "FX_VAL = 99\n")
+    # Imported fixture helper referencing another fixture (`other_fx`).
+    _write(
+        tmp_path,
+        "pkg/uses_fixture_helper.py",
+        """\
+import pytest
+from pkg.fx_dep import FX_VAL
+
+@pytest.fixture
+def imported_fx(other_fx):
+    return FX_VAL + other_fx
+""",
+    )
+    _write(tmp_path, "pkg/other_fx_mod.py", "OTHER = 1\n")
+    _write(
+        tmp_path,
+        "tests/conftest.py",
+        """\
+import pytest
+
+@pytest.fixture
+def my_fx():
+    from pkg.fx_dep import FX_VAL
+    return FX_VAL
+
+@pytest.fixture
+def other_fx():
+    from pkg.other_fx_mod import OTHER
+    return OTHER
+""",
+    )
+    # 12 test files sharing the cyclic production graph.
+    for i in range(12):
+        _write(
+            tmp_path,
+            f"tests/test_shared_{i}.py",
+            f"""\
+from pkg.cycle_a import step_a
+
+def test_case_{i}():
+    assert step_a(1) == 42
+""",
+        )
+    # A test file that explicitly requests `my_fx` and uses `imported_fx`.
+    _write(
+        tmp_path,
+        "tests/test_with_fixture.py",
+        """\
+from pkg.cycle_a import step_a
+from pkg.uses_fixture_helper import imported_fx  # noqa: F401
+
+def test_uses_both(my_fx, imported_fx):
+    assert step_a(my_fx) == 42
+    assert imported_fx == 100
+""",
+    )
+
+    from pytest_telescope import model as model_mod
+
+    orig_import_bindings = model_mod.dep_graph_mod.DependencyGraph._import_edges_and_bindings
+    import_calls: list[str] = []
+
+    def counting_import_bindings(self, filename, imports):
+        import_calls.append(filename)
+        return orig_import_bindings(self, filename, imports)
+
+    monkeypatch.setattr(
+        model_mod.dep_graph_mod.DependencyGraph,
+        "_import_edges_and_bindings",
+        counting_import_bindings,
+    )
+
+    manifest = model_mod.load(tmp_path)
+    graph = manifest.dep_graph
+    assert graph is not None
+
+    # Every production module's top-level imports were resolved at most once despite 13 test files.
+    assert import_calls.count("pkg/cycle_a.py") == 1
+    assert import_calls.count("pkg/cycle_b.py") == 1
+    assert import_calls.count("pkg/leaf.py") == 1
+
+    # Compare memoized (record_paths=False) vs un-shortcutted BFS (record_paths=True) for every file.
+    for test_file in sorted(manifest.inventory):
+        fast_scope, _ = graph.resolve_file_union(test_file, record_paths=False)
+        full_scope, _ = graph.resolve_file_union(test_file, record_paths=True)
+        assert fast_scope.inputs == full_scope.inputs, test_file
+
+    # `test_shared_0.py` calls `step_a(my_fx)` — `my_fx` is a production parameter name, NOT a test fixture,
+    # so `pkg/fx_dep.py` (used only by conftest's `my_fx`) must NOT be pulled into `test_shared_0.py`!
+    shared_inputs = set(graph.resolve_file_union("tests/test_shared_0.py")[0].inputs)
+    assert "data/shared.txt" in shared_inputs
+    assert "pkg/cycle_a.py" in shared_inputs
+    assert "pkg/cycle_b.py" in shared_inputs
+    assert "pkg/leaf.py" in shared_inputs
+    assert "pkg/fx_dep.py" not in shared_inputs
+    assert "pkg/other_fx_mod.py" not in shared_inputs
+
+    # Meanwhile `test_with_fixture.py` explicitly requests `my_fx` and `imported_fx` (which chains to `other_fx`).
+    fx_inputs = set(graph.resolve_file_union("tests/test_with_fixture.py")[0].inputs)
+    assert "pkg/fx_dep.py" in fx_inputs
+    assert "pkg/other_fx_mod.py" in fx_inputs
+    assert "data/shared.txt" in fx_inputs
+
+    # Run end-to-end in real Bubblewrap to confirm execution passes with memoized scopes.
+    cache = tmp_path.parent / (tmp_path.name + "-cache")
+    res = controller.run(tmp_path, cache_dir=cache)
+    assert res["status"] == "passed", res
+    assert res["counts"]["passed"] == 13
+
+
+def test_tarjan_pure_false_propagation_symlinks_reentry_and_extra_edges(tmp_path):
+    """Exercise Tarjan pure=False SCC propagation, symlinks, test_file re-entry, and extra_edges."""
+    _write(
+        tmp_path,
+        "pyproject.toml",
+        """\
+[tool.pytest.ini_options]
+pythonpath = ["."]
+
+[tool.pytest_telescope]
+test_roots = ["tests"]
+
+[tool.pytest_telescope.dependency_graph.overrides."tests/test_edges.py"]
+edges = ["data/override_edge.txt"]
+""",
+    )
+    _write(tmp_path, "data/override_edge.txt", "override-edge\n")
+    _write(tmp_path, "pkg/__init__.py", "")
+    _write(tmp_path, "pkg/real_target.py", "SYM_VAL = 'from-symlink'\n")
+    (tmp_path / "pkg/link_mod.py").symlink_to("real_target.py")
+
+    # Non-fixture cyclic helper SCC (h1 <-> h2) where h2 references a fixture-consuming node
+    # (`usefix_helper` decorated with @pytest.mark.usefixtures), exercising Tarjan pure=False
+    # propagation across the SCC while keeping sibling `pure_leaf` cached.
+    _write(tmp_path, "pkg/pure_leaf.py", "def pure_fn():\n    return 7\n")
+    _write(tmp_path, "pkg/fx_secret.py", "SECRET = 'fx-ok'\n")
+    _write(
+        tmp_path,
+        "pkg/scc_impure_a.py",
+        """\
+from pkg import scc_impure_b, pure_leaf
+
+def h1():
+    return pure_leaf.pure_fn() + scc_impure_b.h2()
+""",
+    )
+    _write(
+        tmp_path,
+        "pkg/scc_impure_b.py",
+        """\
+import pytest
+from pkg import scc_impure_a
+
+@pytest.mark.usefixtures("secret_fx")
+def usefix_target():
+    return 1
+
+def h2():
+    if False:
+        return scc_impure_a.h1()
+    return usefix_target()
+""",
+    )
+    # Circular helper that imports back into `tests/test_reentry.py`.
+    _write(
+        tmp_path,
+        "pkg/reentry_helper.py",
+        """\
+def call_back():
+    import tests.test_reentry as tr
+    return tr.MARKER_VAL
+""",
+    )
+    _write(
+        tmp_path,
+        "tests/conftest.py",
+        """\
+import pytest
+
+@pytest.fixture
+def secret_fx():
+    from pkg.fx_secret import SECRET
+    return SECRET
+""",
+    )
+    _write(
+        tmp_path,
+        "tests/test_edges.py",
+        """\
+from pathlib import Path
+from pkg.link_mod import SYM_VAL
+from pkg.scc_impure_a import h1
+
+def test_tarjan_and_symlink(secret_fx):
+    assert SYM_VAL == "from-symlink"
+    assert h1() == 8
+    assert secret_fx == "fx-ok"
+    assert Path("data/override_edge.txt").read_text().strip() == "override-edge"
+""",
+    )
+    _write(
+        tmp_path,
+        "tests/test_reentry.py",
+        """\
+from pkg.reentry_helper import call_back
+
+MARKER_VAL = 123
+
+def test_reentry(secret_fx):
+    assert call_back() == 123
+    assert secret_fx == "fx-ok"
+""",
+    )
+
+    from pytest_telescope import model as model_mod
+
+    manifest = model_mod.load(tmp_path)
+    graph = manifest.dep_graph
+    assert graph is not None
+
+    # Directly trigger Tarjan on the impure SCC root to verify pure=False propagation & pure sibling caching.
+    assert graph._compute_static_closure(("pkg/scc_impure_a.py", "h1")) is None
+    assert graph._static_closure_cache[("pkg/scc_impure_a.py", "h1")] is None
+    assert graph._static_closure_cache[("pkg/scc_impure_b.py", "h2")] is None
+    assert graph._static_closure_cache[("pkg/pure_leaf.py", "pure_fn")] is not None
+
+    # Verify exact parity between record_paths=False and record_paths=True across both files.
+    for test_file in sorted(manifest.inventory):
+        fast_scope, _ = graph.resolve_file_union(test_file, record_paths=False)
+        full_scope, _ = graph.resolve_file_union(test_file, record_paths=True)
+        assert fast_scope.inputs == full_scope.inputs, test_file
+
+    edges_inputs = set(graph.resolve_file_union("tests/test_edges.py")[0].inputs)
+    assert {
+        "pkg/link_mod.py",
+        "pkg/real_target.py",
+        "pkg/fx_secret.py",
+        "data/override_edge.txt",
+    } <= edges_inputs
+
+    cache = tmp_path.parent / (tmp_path.name + "-cache")
+    res = controller.run(tmp_path, cache_dir=cache)
+    assert res["status"] == "passed", res
+    assert res["counts"]["passed"] == 2
+
+
+def test_custom_python_functions_and_aliased_test_functions_resolve_fixtures(tmp_path):
+    """Custom python_functions (inherited) and aliased/re-exported test functions resolve fixtures."""
+    _write(
+        tmp_path,
+        "pyproject.toml",
+        """\
+[tool.pytest.ini_options]
+pythonpath = ["."]
+python_functions = ["test_*", "check_*"]
+
+[tool.pytest_telescope]
+test_roots = ["tests"]
+""",
+    )
+    _write(tmp_path, "pkg/__init__.py", "")
+    _write(tmp_path, "pkg/inherited_dep.py", "INHERITED = 'ok-inherited'\n")
+    _write(tmp_path, "pkg/aliased_dep.py", "ALIASED = 'ok-aliased'\n")
+    _write(tmp_path, "pkg/assigned_dep.py", "ASSIGNED = 'ok-assigned'\n")
+    _write(
+        tmp_path,
+        "tests/conftest.py",
+        """\
+import pytest
+
+@pytest.fixture
+def inherited_fx():
+    from pkg.inherited_dep import INHERITED
+    return INHERITED
+
+@pytest.fixture
+def aliased_fx():
+    from pkg.aliased_dep import ALIASED
+    return ALIASED
+
+@pytest.fixture
+def assigned_fx():
+    from pkg.assigned_dep import ASSIGNED
+    return ASSIGNED
+""",
+    )
+    _write(
+        tmp_path,
+        "tests/base_helpers.py",
+        """\
+class BaseSuite:
+    def check_inherited(self, inherited_fx):
+        assert inherited_fx == "ok-inherited"
+
+def verify_aliased(aliased_fx):
+    assert aliased_fx == "ok-aliased"
+
+def verify_assigned(assigned_fx):
+    assert assigned_fx == "ok-assigned"
+""",
+    )
+    _write(
+        tmp_path,
+        "tests/test_patterns.py",
+        """\
+from tests.base_helpers import BaseSuite, verify_aliased as test_imported_alias, verify_assigned
+
+class TestChild(BaseSuite):
+    pass
+
+test_assigned_alias = verify_assigned
+""",
+    )
+
+    from pytest_telescope import model as model_mod
+
+    manifest = model_mod.load(tmp_path)
+    graph = manifest.dep_graph
+    assert graph is not None
+    fast_scope, _ = graph.resolve_file_union("tests/test_patterns.py", record_paths=False)
+    full_scope, _ = graph.resolve_file_union("tests/test_patterns.py", record_paths=True)
+    assert fast_scope.inputs == full_scope.inputs
+    assert {
+        "pkg/inherited_dep.py",
+        "pkg/aliased_dep.py",
+        "pkg/assigned_dep.py",
+    } <= set(fast_scope.inputs)
+
+    cache = tmp_path.parent / (tmp_path.name + "-cache")
+    res = controller.run(tmp_path, cache_dir=cache)
+    assert res["status"] == "passed", res
+    assert res["counts"]["passed"] == 3
+
+
+def test_future_annotations_avoids_spurious_module_edges_while_preserving_eager_and_decorated(
+    tmp_path,
+):
+    """PEP 563 skips undecorated function annotations at <module> load time, while eager and decorated keep them."""
+    _write(
+        tmp_path,
+        "pyproject.toml",
+        """\
+[tool.pytest.ini_options]
+pythonpath = ["."]
+
+[tool.pytest_telescope]
+test_roots = ["tests"]
+""",
+    )
+    _write(tmp_path, "pkg/__init__.py", "")
+    _write(tmp_path, "pkg/heavy.py", "HEAVY = 1\n")
+    _write(
+        tmp_path,
+        "pkg/pep563_mod.py",
+        """\
+from __future__ import annotations
+
+class LazyHolder:
+    def heavy_method(self):
+        from pkg.heavy import HEAVY
+        return HEAVY
+
+def unused_helper(x: LazyHolder) -> LazyHolder:
+    return x
+
+def light_fn():
+    return 10
+""",
+    )
+    _write(
+        tmp_path,
+        "pkg/pep563_decorated.py",
+        """\
+from __future__ import annotations
+
+def passthrough(fn):
+    return fn
+
+class LazyHolder:
+    def heavy_method(self):
+        from pkg.heavy import HEAVY
+        return HEAVY
+
+@passthrough
+def decorated_helper(x: LazyHolder) -> LazyHolder:
+    return x
+
+def light_fn():
+    return 20
+""",
+    )
+    _write(
+        tmp_path,
+        "pkg/eager_mod.py",
+        """\
+class LazyHolder:
+    def heavy_method(self):
+        from pkg.heavy import HEAVY
+        return HEAVY
+
+def unused_helper(x: LazyHolder) -> LazyHolder:
+    return x
+
+def light_fn():
+    return 30
+""",
+    )
+    _write(
+        tmp_path,
+        "tests/test_annotations.py",
+        """\
+def test_pep563_light():
+    from pkg.pep563_mod import light_fn
+    assert light_fn() == 10
+
+def test_pep563_decorated_light():
+    from pkg.pep563_decorated import light_fn
+    assert light_fn() == 20
+
+def test_eager_light():
+    from pkg.eager_mod import light_fn
+    assert light_fn() == 30
+""",
+    )
+
+    from pytest_telescope import model as model_mod
+    from pytest_telescope.result import owner_identity
+
+    manifest = model_mod.load(tmp_path)
+    graph = manifest.dep_graph
+    assert graph is not None
+
+    def item_inputs(fn_name):
+        owners = [
+            owner_identity("tests/test_annotations.py", []),
+            owner_identity("tests/test_annotations.py", [fn_name]),
+        ]
+        return set(graph.resolve_item("tests/test_annotations.py", owners)[0].inputs)
+
+    # PEP 563 undecorated annotation does NOT pull pkg/heavy.py into light_fn().
+    assert "pkg/heavy.py" not in item_inputs("test_pep563_light")
+    # PEP 563 decorated function conservatively keeps annotation reference at <module> time.
+    assert "pkg/heavy.py" in item_inputs("test_pep563_decorated_light")
+    # Without PEP 563, annotations are evaluated at def time so pkg/heavy.py is included.
+    assert "pkg/heavy.py" in item_inputs("test_eager_light")
+
+    cache = tmp_path.parent / (tmp_path.name + "-cache")
+    res = controller.run(tmp_path, cache_dir=cache)
+    assert res["status"] == "passed", res
+    assert res["counts"]["passed"] == 3
