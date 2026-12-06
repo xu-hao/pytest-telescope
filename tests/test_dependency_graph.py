@@ -1506,9 +1506,10 @@ def test_uses_both(my_fx, imported_fx):
 """,
     )
 
+    from pytest_telescope import dep_graph as dep_graph_mod
     from pytest_telescope import model as model_mod
 
-    orig_import_bindings = model_mod.dep_graph_mod.DependencyGraph._import_edges_and_bindings
+    orig_import_bindings = dep_graph_mod.DependencyGraph._import_edges_and_bindings
     import_calls: list[str] = []
 
     def counting_import_bindings(self, filename, imports):
@@ -1516,7 +1517,7 @@ def test_uses_both(my_fx, imported_fx):
         return orig_import_bindings(self, filename, imports)
 
     monkeypatch.setattr(
-        model_mod.dep_graph_mod.DependencyGraph,
+        dep_graph_mod.DependencyGraph,
         "_import_edges_and_bindings",
         counting_import_bindings,
     )
@@ -1556,7 +1557,7 @@ def test_uses_both(my_fx, imported_fx):
     cache = tmp_path.parent / (tmp_path.name + "-cache")
     res = controller.run(tmp_path, cache_dir=cache)
     assert res["status"] == "passed", res
-    assert res["counts"]["passed"] == 13
+    assert res["cases"]["passed"] == 13
 
 
 def test_tarjan_pure_false_propagation_symlinks_reentry_and_extra_edges(tmp_path):
@@ -1692,7 +1693,7 @@ def test_reentry(secret_fx):
     cache = tmp_path.parent / (tmp_path.name + "-cache")
     res = controller.run(tmp_path, cache_dir=cache)
     assert res["status"] == "passed", res
-    assert res["counts"]["passed"] == 2
+    assert res["cases"]["passed"] == 2
 
 
 def test_custom_python_functions_and_aliased_test_functions_resolve_fixtures(tmp_path):
@@ -1780,7 +1781,7 @@ test_assigned_alias = verify_assigned
     cache = tmp_path.parent / (tmp_path.name + "-cache")
     res = controller.run(tmp_path, cache_dir=cache)
     assert res["status"] == "passed", res
-    assert res["counts"]["passed"] == 3
+    assert res["cases"]["passed"] == 3
 
 
 def test_future_annotations_avoids_spurious_module_edges_while_preserving_eager_and_decorated(
@@ -1898,4 +1899,4 @@ def test_eager_light():
     cache = tmp_path.parent / (tmp_path.name + "-cache")
     res = controller.run(tmp_path, cache_dir=cache)
     assert res["status"] == "passed", res
-    assert res["counts"]["passed"] == 3
+    assert res["cases"]["passed"] == 3
