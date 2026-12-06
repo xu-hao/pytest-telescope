@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.3.1
+
+### Fixes
+
+- **Memoize dependency-graph import bindings, static neighbors, and pure-static subgraph closures.**
+  `DependencyGraph` now caches per-file top-level import bindings, symlink chains, symbol
+  resolutions, ancestor `conftest.py` lookups, fixture indices, per-node static adjacency,
+  and file/item resolution results, and memoizes pure-static production subgraphs via
+  iterative Tarjan SCC condensation when building scopes. Also honors `from __future__ import
+  annotations` (PEP 563) so undecorated function annotations do not create spurious import-time
+  edges, avoids binding test fixtures to non-fixture production function parameter names
+  (while preserving custom `python_functions` and aliased test functions), and removes unused
+  `ast.dump()` per-definition hashing from summary extraction (`dep-graph-summary-v2`),
+  cutting planning time on large multi-hundred-file suites by ~65-100x.
+
 ## 0.3.0
 
 ### Breaking changes
