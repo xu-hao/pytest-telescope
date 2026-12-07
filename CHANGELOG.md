@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+### Features
+
+- **Shared lock-free repo-level dependency-graph cache and tree-digest snapshots.**
+  Decoupled dependency-graph storage from the exclusively locked per-suite result
+  `cache_dir` via `--dep-graph-cache-dir` on `run`, `plan`, and `deps`, the
+  `dep_graph_cache_dir` Python API parameter (`run`, `make_plan`, `model.load`), and
+  `[tool.pytest_telescope.dependency_graph] cache_dir` in `pyproject.toml` (falling back to
+  `<cache_dir>/dep_graph` when unset). Replaced thousands of individual per-file JSON
+  summary files with a concurrency-safe WAL-mode SQLite AST summary store
+  (`summaries.sqlite3`) plus atomic whole-repository/config-digest graph snapshots
+  (`snapshots/` and `heads/`) and shared `StaticDiscovery` AST/marker metadata. Concurrent
+  readers and writers across suites, shards, and worktrees reuse identical tree states
+  while avoiding AST re-parsing and Tarjan SCC recomputation, while preserving sound
+  invalidation on file edits, additions, deletions, symlink changes, absent probes, and
+  configuration updates as well as corruption recovery.
+
 ## 0.3.1
 
 ### Fixes

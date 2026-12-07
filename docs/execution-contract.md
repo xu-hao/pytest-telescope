@@ -612,6 +612,10 @@ and bounded failure evidence, not arbitrary pytest output.
 - `run --no-cache`: execute without reading or writing successful result records.
 - `run --explain`: explain each case's route and execution or reuse decision.
 - `run --cache-dir PATH`: select the result-record directory.
+- `run --dep-graph-cache-dir PATH` (also accepted by `plan` and `deps`): select the shared
+  dependency-graph cache directory independently of `--cache-dir` (overriding
+  `[tool.pytest_telescope.dependency_graph] cache_dir`; falling back to
+  `<cache_dir>/dep_graph` when neither is set).
 - `run --result-store URL`: also read missing records from, and upload new records to,
   a [remote result store](result-store.md). Without it, or its configuration key, no
   remote request is sent.
@@ -749,14 +753,42 @@ Fixture parameters, `@pytest.mark.usefixtures`, `autouse=True` fixtures, and lit
 `pytest_plugins` across applicable `conftest.py` files are matched at definition
 granularity.
 
-Per-file AST summaries are pure functions of file bytes, keyed by SHA-256 and cached under
-`<cache_dir>/dep_graph/` when cache records are published (bypassed with `--no-cache` or
-`cache = false`, and never written on refused or ordinary-only runs). Module lookup
-resolves imports on demand under `python_roots` without walking unrelated directories.
-Cross-module edges, transitive closure, and configuration overrides are resolved
-deterministically in memory over those summaries and projected to canonical project inputs
-that remain subject to Bubblewrap's [one-path rule](bubblewrap.md#one-path-for-every-file)
-and fail-closed verification.
+Per-file AST summaries are pure functions of file bytes and schema version, stored in a
+shared lock-free WAL-mode SQLite store (`summaries.sqlite3`) alongside atomic
+tree/config-digest graph snapshots (`snapshots/` and `heads/`) under
+`dep_graph_cache_dir`. Cache directory resolution follows:
+
+1. Explicit `--dep-graph-cache-dir` CLI flag (`run`, `plan`, `deps`) or
+   `dep_graph_cache_dir` Python API keyword (`run`, `make_plan`, `model.load`).
+2. `[tool.pytest_telescope.dependency_graph] cache_dir` in `pyproject.toml` (relative paths
+   resolve against the project root; absolute paths are also supported).
+3. Backward-compatible default `<cache_dir>/dep_graph`.
+
+Unlike the per-suite result `cache_dir` (whose short critical-section lock guards result
+staging and publication), `dep_graph_cache_dir` supports safe lock-free concurrent readers
+(including read-only directories) and concurrent atomic writers across suites, shards, and
+worktrees. If `dep_graph_cache_dir` lies inside the project root it is automatically
+excluded from discovery and sandbox views, and setting it to the project root itself is
+refused with `DeclarationError`. Both `--no-cache` and `dependency_graph.cache = false`
+bypass reading and writing the dependency-graph store, and `plan` / failed / refused /
+ordinary-only runs never write to it.
+
+A whole-repository snapshot is keyed by the deterministic digest of the sorted scanned Python
+file entries `(rel_path, content_sha256, symlink_target)`, `absent_probes` (candidate missing
+`conftest.py`, shadowing root, and symlink paths), `[tool.pytest_telescope.dependency_graph]`
+configuration digest, and schema version. When another suite, shard, or worktree sees an
+unchanged repository tree matching a recorded snapshot, it restores the cached summaries,
+marker metadata, and Tarjan SCC static closures directly without re-parsing ASTs or
+recomputing Tarjan closures (while still re-expanding live non-Python edge globs). Any edit,
+addition, deletion, symlink target change, new shadowing/conftest file, or
+`dependency_graph` configuration change misses cleanly, re-parses only modified files via
+the content-addressed summary store, and writes a new atomic snapshot; corrupt or truncated
+database/snapshot files recover by rebuilding cleanly.
+
+Module lookup resolves imports on demand under `python_roots` without walking unrelated
+directories. Cross-module edges, transitive closure, and configuration overrides are
+projected to canonical project inputs that remain subject to Bubblewrap's
+[one-path rule](bubblewrap.md#one-path-for-every-file) and fail-closed verification.
 
 ```toml
 [tool.pytest_telescope.dependency_graph]
@@ -764,7 +796,8 @@ enabled = true              # default; set false for manual-only declarations
 default_scoped = true       # default; every suite test is scoped unless opted out
 python_roots = ["src", "."] # optional; auto-inferred from pythonpath, suite roots, src/, and "."
 include_conftest = true     # default; include ancestor conftest.py files and their closure
-cache = true                # default; cache per-file AST summaries by SHA-256
+cache = true                # default; cache AST summaries and whole-repo snapshots
+cache_dir = ".pytest-telescope/dep_graph" # optional shared location (relative to project root or absolute)
 
 [tool.pytest_telescope.dependency_graph.edges]
 "pkg/runner.py::spawn" = ["pkg/worker.py::main", "data/template.txt"]
@@ -795,7 +828,8 @@ env = ["MY_FLAG"]
   module out to ordinary host execution; `@pytest.mark.telescope(telescoped=True)` opts
   in when `default_scoped = false` or inside an opted-out module. `telescoped=False`
   cannot be combined with scope fields on the same marker call or override table.
-- **Inspection CLI**: Run `pytest-telescope deps [target ...]` (where each target is
-  `path/to/test.py` or `path/to/test.py::def_name`) to print the resolved inputs and
-  shortest-path provenance for each file.
+- **Inspection CLI**: Run `pytest-telescope deps [--dep-graph-cache-dir PATH] [target ...]`
+  (where each target is `path/to/test.py` or `path/to/test.py::def_name`) to print the
+  resolved inputs, shortest-path provenance, `snapshot_hit` status, and `tree_digest` for
+  each file.
 

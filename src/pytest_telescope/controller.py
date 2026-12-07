@@ -790,6 +790,7 @@ def run(
     no_cache=False,
     explain=False,
     cache_dir=None,
+    dep_graph_cache_dir=None,
     timeout=60,
     arguments=(),
     workers=None,
@@ -835,6 +836,7 @@ def run(
     manifest = load(
         root,
         cache_dir=state,
+        dep_graph_cache_dir=dep_graph_cache_dir,
         suite_names=suites,
         structural_files=structural_files,
         use_dep_cache=not no_cache,
@@ -1221,6 +1223,9 @@ def run(
         except DeclarationError as error:
             retain_refusal(error)
             raise
+        finally:
+            if manifest.dep_graph is not None:
+                manifest.dep_graph.close_readers()
 
     try:
         box = (
@@ -1254,8 +1259,26 @@ def run(
     }
     state.mkdir(parents=True, exist_ok=True, mode=0o700)
     cancellation = threading.Event()
+
+    def _dep_graph_run_succeeded():
+        if progress["parked"]:
+            return False
+        cur_counts = _counts(results, collect_only=collect_only)
+        if cur_counts["failed"] or cur_counts["infrastructure_error"]:
+            return False
+        if collection["outcome"] in {"failed", "infrastructure_error"}:
+            return False
+        if any(
+            group["outcome"] in {"failed", "infrastructure_error"}
+            or group["stop_reason"] in {"pytest-stop", "collection", "infrastructure", "cancelled"}
+            for group in groups
+        ):
+            return False
+        return bool(len(results) if collect_only else sum(row["collected"] for row in results))
+
     blocked = None
     published = set()
+    collected_clean = False
     try:
         inventory_state = state / "inventory"
         with PendingRecords(
@@ -1744,6 +1767,7 @@ def run(
                     tools.verify(tuple(manifest.tools))
                     pending.publish_on_exit = True
                     progress["published"] = True
+                    collected_clean = True
                     return summary()
                 jobs = []
                 for candidate in candidates:
@@ -2028,15 +2052,17 @@ def run(
             if blocked is None:
                 published = set(pending.publish())
                 progress["published"] = True
-                if published and manifest.dep_graph is not None:
+                if manifest.dep_graph is not None and _dep_graph_run_succeeded():
                     manifest.dep_graph.flush_cache()
             else:
                 # A completed success is not reusable until every owned copy is removed.
                 stop("infrastructure_error", blocked)
     except DeclarationError as error:
+        collected_clean = False
         retain_refusal(error)
         raise
     except (InfrastructureError, OSError) as exc:
+        collected_clean = False
         stop(
             "infrastructure_error",
             str(exc) if isinstance(exc, InfrastructureError) else "owned storage operation failed",
@@ -2044,6 +2070,11 @@ def run(
         for row in results:
             if row["outcome"] == "infrastructure_error":
                 row["reason"] = collection["reason"]
+    finally:
+        if collected_clean and manifest.dep_graph is not None and _dep_graph_run_succeeded():
+            manifest.dep_graph.flush_cache()
+        if manifest.dep_graph is not None:
+            manifest.dep_graph.close_readers()
     fresh = [(path, *uploads[path]) for path in uploads if path in published]
     if remote is not None and fresh:
         # Write-behind: only records this invocation published locally, after the cache
@@ -2172,12 +2203,16 @@ def main(argv=None):
 
     parser = Parser(prog="pytest-telescope")
     subparsers = parser.add_subparsers(dest="command", required=True)
-    subparsers.add_parser("plan", help="preview routes and literal declarations without collecting")
+    plan_parser = subparsers.add_parser(
+        "plan", help="preview routes and literal declarations without collecting"
+    )
+    plan_parser.add_argument("--dep-graph-cache-dir", type=str)
     deps_parser = subparsers.add_parser(
         "deps",
         help="inspect statically discovered definition dependencies and provenance",
     )
     deps_parser.add_argument("--cache-dir", type=Path)
+    deps_parser.add_argument("--dep-graph-cache-dir", type=str)
     deps_parser.add_argument("--no-cache", action="store_true")
     deps_parser.add_argument("--suite", action="append", dest="suites")
     deps_parser.add_argument("targets", nargs="*")
@@ -2189,6 +2224,7 @@ def main(argv=None):
     execution.add_argument("--explain", action="store_true")
     execution.add_argument("--collect-only", action="store_true")
     execution.add_argument("--cache-dir", type=Path)
+    execution.add_argument("--dep-graph-cache-dir", type=str)
     execution.add_argument("--timeout", type=float, default=60)
     execution.add_argument("--execution-mode", choices=("case", "batch"))
     execution.add_argument("--fixture-guard", choices=("available-v1",))
@@ -2206,7 +2242,7 @@ def main(argv=None):
         if options.command == "plan":
             from .plan import make_plan
 
-            result = make_plan(Path.cwd())
+            result = make_plan(Path.cwd(), dep_graph_cache_dir=options.dep_graph_cache_dir)
         elif options.command == "deps":
             root_path = Path.cwd().resolve()
             state = (
@@ -2217,6 +2253,7 @@ def main(argv=None):
             manifest = load(
                 root_path,
                 cache_dir=state,
+                dep_graph_cache_dir=options.dep_graph_cache_dir,
                 suite_names=options.suites,
                 use_dep_cache=not options.no_cache,
             )
@@ -2224,17 +2261,22 @@ def main(argv=None):
                 raise DeclarationError(
                     "dependency_graph is not enabled in [tool.pytest_telescope.dependency_graph]"
                 )
-            selected_targets = options.targets or manifest.inventory
-            explained = [manifest.dep_graph.explain(target) for target in selected_targets]
-            if not options.no_cache:
-                manifest.dep_graph.flush_cache()
-            result = {
-                "mode": "deps",
-                "python_roots": list(manifest.dep_graph.config.python_roots),
-                "cache_hits": manifest.dep_graph.cache_hits,
-                "cache_misses": manifest.dep_graph.cache_misses,
-                "targets": explained,
-            }
+            try:
+                selected_targets = options.targets or manifest.inventory
+                explained = [manifest.dep_graph.explain(target) for target in selected_targets]
+                if not options.no_cache:
+                    manifest.dep_graph.flush_cache()
+                result = {
+                    "mode": "deps",
+                    "python_roots": list(manifest.dep_graph.config.python_roots),
+                    "cache_hits": manifest.dep_graph.cache_hits,
+                    "cache_misses": manifest.dep_graph.cache_misses,
+                    "snapshot_hit": manifest.dep_graph.snapshot_hit,
+                    "tree_digest": manifest.dep_graph.tree_digest,
+                    "targets": explained,
+                }
+            finally:
+                manifest.dep_graph.close_readers()
         else:
             arguments = (
                 options.arguments[1:] if options.arguments[:1] == ["--"] else options.arguments
@@ -2246,6 +2288,7 @@ def main(argv=None):
                 explain=options.explain,
                 collect_only=options.collect_only,
                 cache_dir=options.cache_dir,
+                dep_graph_cache_dir=options.dep_graph_cache_dir,
                 timeout=options.timeout,
                 arguments=arguments,
                 workers=options.workers,

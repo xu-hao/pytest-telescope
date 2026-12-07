@@ -274,39 +274,82 @@ class StaticDiscovery:
     verifies each file's frozen copy once per invocation, so an alias costs relabeling only.
     """
 
-    def __init__(self, root):
+    def __init__(self, root, *, dep_graph=None):
         self.root = root
+        self.dep_graph = dep_graph
         self.files = {}
         self.origins = set()
         self.source = self.nodes = self.markers = 0
 
-    def scan(self, name):
-        found = self.files.get(name)
-        if found is not None:
-            return found
-        try:
-            content, _ = regular_bytes(
-                self.root, name, markers.MAX_SOURCE, oversize=markers.oversize_message()
-            )
-        except DeclarationError as exc:
-            raise DeclarationError(f"{exc}: {name}") from exc
-        self.source += len(content)
+    def _charge_budgets(self, byte_size, nodes):
+        self.source += byte_size
         if self.source > markers.MAX_TOTAL_SOURCE:
             raise DeclarationError(
                 "Python source for static discovery exceeds the "
                 f"{markers.size_text(markers.MAX_TOTAL_SOURCE)} total budget"
             )
-        try:
-            rows, nodes = markers.scan(content)
-        except markers.MarkerError as exc:
-            raise DeclarationError(f"{exc}: {name}") from exc
         self.nodes += nodes
         if self.nodes > markers.MAX_TOTAL_NODES:
             raise DeclarationError(
                 "Python syntax for static discovery exceeds the total budget of "
                 f"{markers.MAX_TOTAL_NODES:,} AST nodes"
             )
-        found = self.files[name] = markers.Scan(name, hashlib.sha256(content).hexdigest(), rows)
+
+    def scan(self, name):
+        found = self.files.get(name)
+        if found is not None:
+            return found
+        if self.dep_graph is not None:
+            cached = self.dep_graph.cached_marker_scan(name)
+            if cached is not None:
+                sha, byte_size, nodes, depth, rows = cached
+                if (
+                    0 <= byte_size <= markers.MAX_SOURCE
+                    and 0 < nodes <= markers.MAX_NODES
+                    and 0 <= depth <= markers.MAX_DEPTH
+                    and len(rows) <= markers.MAX_MARKERS
+                ):
+                    self._charge_budgets(byte_size, nodes)
+                    found = self.files[name] = markers.Scan(name, sha, rows)
+                    return found
+        try:
+            content, _ = regular_bytes(
+                self.root, name, markers.MAX_SOURCE, oversize=markers.oversize_message()
+            )
+        except DeclarationError as exc:
+            raise DeclarationError(f"{exc}: {name}") from exc
+        byte_size = len(content)
+        sha = hashlib.sha256(content).hexdigest()
+        if self.dep_graph is not None:
+            hit = self.dep_graph.lookup_cached_summary_for_markers(name, sha)
+            if hit is not None:
+                nodes, depth, rows = hit
+                if (
+                    0 < nodes <= markers.MAX_NODES
+                    and 0 <= depth <= markers.MAX_DEPTH
+                    and len(rows) <= markers.MAX_MARKERS
+                ):
+                    self.dep_graph.record_discovered_file(name, sha, byte_size, nodes, depth, rows)
+                    self._charge_budgets(byte_size, nodes)
+                    found = self.files[name] = markers.Scan(name, sha, rows)
+                    return found
+        if self.source + byte_size > markers.MAX_TOTAL_SOURCE:
+            raise DeclarationError(
+                "Python source for static discovery exceeds the "
+                f"{markers.size_text(markers.MAX_TOTAL_SOURCE)} total budget"
+            )
+        try:
+            tree, nodes_list, parents, max_depth = markers.parse_bounded(content)
+            rows = markers.scan_parsed(parents, nodes_list)
+        except markers.MarkerError as exc:
+            raise DeclarationError(f"{exc}: {name}") from exc
+        nodes = len(nodes_list)
+        if self.dep_graph is not None:
+            self.dep_graph.record_parsed_ast(sha, tree, nodes, max_depth, rows)
+            self.dep_graph.attach_marker_rows(name, sha, rows)
+            self.dep_graph.record_discovered_file(name, sha, byte_size, nodes, max_depth, rows)
+        self._charge_budgets(byte_size, nodes)
+        found = self.files[name] = markers.Scan(name, sha, rows)
         return found
 
     def origin(self, origin, name):
@@ -619,13 +662,22 @@ REMOVED_SETTINGS = {
 }
 
 
-def load(root, *, cache_dir=None, suite_names=None, structural_files=None, use_dep_cache=True):
+def load(
+    root,
+    *,
+    cache_dir=None,
+    dep_graph_cache_dir=None,
+    suite_names=None,
+    structural_files=None,
+    use_dep_cache=True,
+):
     from . import dep_graph as dep_graph_mod
     from . import tool_context
 
     root = Path(root).resolve()
     excluded = set()
     budget = [0]
+    cache = None
     if cache_dir is not None:
         cache = Path(cache_dir).resolve()
         if cache == root:
@@ -662,6 +714,15 @@ def load(root, *, cache_dir=None, suite_names=None, structural_files=None, use_d
             "dependency_graph",
         },
     )
+    raw_dep_graph = spec.get("dependency_graph")
+    config_dg_cache = raw_dep_graph.get("cache_dir") if isinstance(raw_dep_graph, dict) else None
+    resolved_dg_cache, extra_dg_excluded = dep_graph_mod.resolve_dep_graph_cache_path(
+        root,
+        cache_dir=cache,
+        config_cache_dir=config_dg_cache,
+        dep_graph_cache_dir=dep_graph_cache_dir,
+    )
+    excluded.update(extra_dg_excluded)
     max_visits = spec.get("max_visits", MAX_VISITS)
     if type(max_visits) is not int or not 1 <= max_visits <= MAX_CONFIGURED_VISITS:
         raise DeclarationError("max_visits must be an integer from 1 to 100000000")
@@ -875,192 +936,212 @@ def load(root, *, cache_dir=None, suite_names=None, structural_files=None, use_d
         hashes[suite.config] = hashlib.sha256(suite.raw).hexdigest()
     for distribution in distributions.values():
         hashes.update(distribution.source_hashes)
-    # Test files and, below, the pool's declared Python sources share one parse budget.
-    discovery = StaticDiscovery(root)
-    for filename in sorted(inventory):
-        scan = discovery.origin(filename, filename)
-        found = markers.label(scan.rows, filename)
-        hashes[filename] = scan.sha256
-        registry.extend(found)
-        for row in found:
-            declarations[row["id"]] = declaration(row["kwargs"], row["id"], allow_telescoped=True)
-    rows_by_file = {}
-    for row in registry:
-        rows_by_file.setdefault(row["file"], []).append(row)
-
-    potential_files = {
-        filename for filename, rows in rows_by_file.items() if any(scoping(row) for row in rows)
-    }
-    if dep_graph_config is not None:
-        potential_files.update(inventory)
-    needed_tools = set(defaults.tools) if potential_files else set()
-    for row in registry:
-        if row["file"] in potential_files:
-            needed_tools.update(declarations[row["id"]].tools)
-    if dep_graph_config is not None:
-        for (ov_file, _), ov in dep_graph_config.overrides.items():
-            if ov_file in potential_files:
-                needed_tools.update(ov.tools)
-                for bname in ov.bundles:
-                    needed_tools.update(resolved[bname].tools)
-    tools = tool_context.load_selected(
-        root, tool_definitions, needed_tools, rootfs_configured=configured_rootfs is not None
-    )
-    tool_links = tool_context.project_links(tools, sorted(tools))
-    for unit, inputs, dependencies in pending_inputs:
-        effective = set(expanded(inputs, "inputs"))
-        for dependency in dependencies:
-            effective.update(dependency.inputs)
-        for name in unit.distributions:
-            effective.update(distributions[name].inputs)
-        if len(effective) + len(unit.absent) > MAX_INPUT_PATHS:
-            raise DeclarationError("effective declaration exceeds 100000 paths")
-        unit.inputs = sorted(effective)
     graph = (
         dep_graph_mod.DependencyGraph(
             root,
             dep_graph_config,
-            cache_dir=None if cache_dir is None else Path(cache_dir).resolve(),
+            cache_dir=cache,
+            dep_graph_cache_dir=resolved_dg_cache,
             excluded=excluded,
             budget=budget,
             max_visits=max_visits,
             expanded_fn=expanded,
-            bundles=resolved,
+            bundles={},
             distributions=distributions,
             use_cache=use_dep_cache,
         )
         if dep_graph_config is not None
         else None
     )
-    for tool in tools.values():
-        hashes[tool.registration["manifest"]] = hashlib.sha256(tool.raw).hexdigest()
-
-    # Validate statically certain inheritance before an ordinary body can run.
-    # Parameter siblings are alternatives: only this parameter plus unconditional
-    # enclosing declarations are known to coexist before actual collection.
-    for row in registry:
-        if graph is None and row["kwargs"].get("telescoped") is True and not scoping(row):
-            raise DeclarationError(
-                "telescoped=True requires [tool.pytest_telescope.dependency_graph] enabled = true"
-                " or explicit scope fields"
-            )
-        selected_tools = set(defaults.tools)
-        env = set(global_env) | set(defaults.env)
-        scoped = False
-        for ancestor in rows_by_file[row["file"]]:
-            if ancestor is row or (
-                ancestor["kind"] in {"scope", "decorator"}
-                and row["owner"][: len(ancestor["owner"])] == ancestor["owner"]
-            ):
-                unit = declarations[ancestor["id"]]
-                selected_tools.update(unit.tools)
-                env.update(unit.env)
-                scoped = scoped or scoping(ancestor)
-        if scoped:
-            tool_context.validate_environment(sorted(env), sorted(selected_tools))
-    if graph is not None:
-        for (ov_file, _), ov in graph.config.overrides.items():
-            if ov.telescoped is False:
-                continue
-            ov_tools = set(defaults.tools) | set(ov.tools)
-            ov_env = set(global_env) | set(defaults.env) | set(ov.env)
-            for bname in ov.bundles:
-                ov_tools.update(resolved[bname].tools)
-                ov_env.update(resolved[bname].env)
-            tool_context.validate_environment(sorted(ov_env), sorted(ov_tools))
-
-    def support(files):
-        """Every file a scoped case of these files could see, plus its expected absence."""
-        inputs = set(files) | set(defaults.inputs)
-        absent, metadata = set(defaults.absent), set(defaults.distributions)
-        selected_tools = set(defaults.tools)
-        env = set(global_env) | set(defaults.env)
-        cache = defaults.cache
-        for filename in files:
-            if graph is not None:
-                resolved_scope, _ = graph.resolve_file_union(filename)
-                inputs.update(resolved_scope.inputs)
-                absent.update(resolved_scope.absent)
-                metadata.update(resolved_scope.distributions)
-                selected_tools.update(resolved_scope.tools)
-                env.update(resolved_scope.env)
-                cache = cache and resolved_scope.cache
-            for row in rows_by_file.get(filename, []):
-                unit = declarations[row["id"]]
-                inputs.update(unit.inputs)
-                absent.update(unit.absent)
-                metadata.update(unit.distributions)
-                selected_tools.update(unit.tools)
-                env.update(unit.env)
-                cache = cache and unit.cache
-        for name in metadata:
-            inputs.update(distributions[name].inputs)
-        inputs.update(tool_context.project_inputs(tools, sorted(selected_tools)))
-        return inputs, absent, metadata, cache, selected_tools, env
-
-    collections, scoped_files, ordinary_files = [], {}, {}
-    pool_inputs, pool_absent = set(), set()
-    pool_tools = set()
-    for suite in configured_suites:
+    try:
         if graph is not None:
-            policies = {
-                name: graph.file_telescoped_policy(name, rows_by_file.get(name, []))
-                for name in suite.inventory
-            }
-            wholly = [name for name in suite.inventory if policies[name] == "scoped"]
-            ordinary_files[suite.name] = [
-                name for name in suite.inventory if policies[name] != "scoped"
-            ]
-            with_scope = [name for name in suite.inventory if policies[name] in ("scoped", "mixed")]
-        else:
-            wholly = [name for name in suite.inventory if module_scoped(rows_by_file.get(name, []))]
-            ordinary_files[suite.name] = [name for name in suite.inventory if name not in wholly]
-            with_scope = [
-                name
-                for name in suite.inventory
-                if any(scoping(row) for row in rows_by_file.get(name, []))
-            ]
-        scoped_files[suite.name] = wholly
-        if with_scope:
-            inputs, absent, _, _, selected_tools, _ = support(with_scope)
-            pool_inputs.update(inputs)
-            pool_absent.update(absent)
-            pool_tools.update(selected_tools)
-        if not wholly:
-            collections.append(None)
-            continue
-        inputs, absent, metadata, cache, selected_tools, env = support(wholly)
-        collection = Unit(
-            suite.name,
-            wholly,
-            sorted(inputs),
-            sorted(absent),
-            cache,
-            sorted(metadata),
-            env=sorted(env),
-            tools=sorted(selected_tools),
-            tool_links=tool_context.project_links(tools, sorted(selected_tools)),
+            graph.preload_cache(inventory)
+        # Test files and, below, the pool's declared Python sources share one parse budget.
+        discovery = StaticDiscovery(root, dep_graph=graph)
+        for filename in sorted(inventory):
+            scan = discovery.origin(filename, filename)
+            found = markers.label(scan.rows, filename)
+            hashes[filename] = scan.sha256
+            registry.extend(found)
+            for row in found:
+                declarations[row["id"]] = declaration(
+                    row["kwargs"], row["id"], allow_telescoped=True
+                )
+        rows_by_file = {}
+        for row in registry:
+            rows_by_file.setdefault(row["file"], []).append(row)
+
+        potential_files = {
+            filename for filename, rows in rows_by_file.items() if any(scoping(row) for row in rows)
+        }
+        if dep_graph_config is not None:
+            potential_files.update(inventory)
+        needed_tools = set(defaults.tools) if potential_files else set()
+        for row in registry:
+            if row["file"] in potential_files:
+                needed_tools.update(declarations[row["id"]].tools)
+        if dep_graph_config is not None:
+            for (ov_file, _), ov in dep_graph_config.overrides.items():
+                if ov_file in potential_files:
+                    needed_tools.update(ov.tools)
+                    for bname in ov.bundles:
+                        needed_tools.update(resolved[bname].tools)
+        tools = tool_context.load_selected(
+            root, tool_definitions, needed_tools, rootfs_configured=configured_rootfs is not None
         )
-        validate_scope(root, collection)
-        collections.append(collection)
-    pool = (
-        Unit(
-            "pool",
-            [],
-            sorted(pool_inputs),
-            sorted(pool_absent),
-            True,
-            tools=sorted(pool_tools),
-            tool_links=tool_context.project_links(tools, sorted(pool_tools)),
+        tool_links = tool_context.project_links(tools, sorted(tools))
+        for unit, inputs, dependencies in pending_inputs:
+            effective = set(expanded(inputs, "inputs"))
+            for dependency in dependencies:
+                effective.update(dependency.inputs)
+            for name in unit.distributions:
+                effective.update(distributions[name].inputs)
+            if len(effective) + len(unit.absent) > MAX_INPUT_PATHS:
+                raise DeclarationError("effective declaration exceeds 100000 paths")
+            unit.inputs = sorted(effective)
+        if graph is not None:
+            graph.set_scope_metadata(resolved, distributions)
+        for tool in tools.values():
+            hashes[tool.registration["manifest"]] = hashlib.sha256(tool.raw).hexdigest()
+
+        # Validate statically certain inheritance before an ordinary body can run.
+        # Parameter siblings are alternatives: only this parameter plus unconditional
+        # enclosing declarations are known to coexist before actual collection.
+        for row in registry:
+            if graph is None and row["kwargs"].get("telescoped") is True and not scoping(row):
+                raise DeclarationError(
+                    "telescoped=True requires [tool.pytest_telescope.dependency_graph] enabled = true"
+                    " or explicit scope fields"
+                )
+            selected_tools = set(defaults.tools)
+            env = set(global_env) | set(defaults.env)
+            scoped = False
+            for ancestor in rows_by_file[row["file"]]:
+                if ancestor is row or (
+                    ancestor["kind"] in {"scope", "decorator"}
+                    and row["owner"][: len(ancestor["owner"])] == ancestor["owner"]
+                ):
+                    unit = declarations[ancestor["id"]]
+                    selected_tools.update(unit.tools)
+                    env.update(unit.env)
+                    scoped = scoped or scoping(ancestor)
+            if scoped:
+                tool_context.validate_environment(sorted(env), sorted(selected_tools))
+        if graph is not None:
+            for (ov_file, _), ov in graph.config.overrides.items():
+                if ov.telescoped is False:
+                    continue
+                ov_tools = set(defaults.tools) | set(ov.tools)
+                ov_env = set(global_env) | set(defaults.env) | set(ov.env)
+                for bname in ov.bundles:
+                    ov_tools.update(resolved[bname].tools)
+                    ov_env.update(resolved[bname].env)
+                tool_context.validate_environment(sorted(ov_env), sorted(ov_tools))
+
+        def support(files):
+            """Every file a scoped case of these files could see, plus its expected absence."""
+            inputs = set(files) | set(defaults.inputs)
+            absent, metadata = set(defaults.absent), set(defaults.distributions)
+            selected_tools = set(defaults.tools)
+            env = set(global_env) | set(defaults.env)
+            cache = defaults.cache
+            for filename in files:
+                if graph is not None:
+                    resolved_scope, _ = graph.resolve_file_union(filename)
+                    inputs.update(resolved_scope.inputs)
+                    absent.update(resolved_scope.absent)
+                    metadata.update(resolved_scope.distributions)
+                    selected_tools.update(resolved_scope.tools)
+                    env.update(resolved_scope.env)
+                    cache = cache and resolved_scope.cache
+                for row in rows_by_file.get(filename, []):
+                    unit = declarations[row["id"]]
+                    inputs.update(unit.inputs)
+                    absent.update(unit.absent)
+                    metadata.update(unit.distributions)
+                    selected_tools.update(unit.tools)
+                    env.update(unit.env)
+                    cache = cache and unit.cache
+            for name in metadata:
+                inputs.update(distributions[name].inputs)
+            inputs.update(tool_context.project_inputs(tools, sorted(selected_tools)))
+            return inputs, absent, metadata, cache, selected_tools, env
+
+        collections, scoped_files, ordinary_files = [], {}, {}
+        pool_inputs, pool_absent = set(), set()
+        pool_tools = set()
+        for suite in configured_suites:
+            if graph is not None:
+                policies = {
+                    name: graph.file_telescoped_policy(name, rows_by_file.get(name, []))
+                    for name in suite.inventory
+                }
+                wholly = [name for name in suite.inventory if policies[name] == "scoped"]
+                ordinary_files[suite.name] = [
+                    name for name in suite.inventory if policies[name] != "scoped"
+                ]
+                with_scope = [
+                    name for name in suite.inventory if policies[name] in ("scoped", "mixed")
+                ]
+                graph.mark_ordinary_covered(
+                    [name for name in suite.inventory if policies[name] not in ("scoped", "mixed")]
+                )
+            else:
+                wholly = [
+                    name for name in suite.inventory if module_scoped(rows_by_file.get(name, []))
+                ]
+                ordinary_files[suite.name] = [
+                    name for name in suite.inventory if name not in wholly
+                ]
+                with_scope = [
+                    name
+                    for name in suite.inventory
+                    if any(scoping(row) for row in rows_by_file.get(name, []))
+                ]
+            scoped_files[suite.name] = wholly
+            if with_scope:
+                inputs, absent, _, _, selected_tools, _ = support(with_scope)
+                pool_inputs.update(inputs)
+                pool_absent.update(absent)
+                pool_tools.update(selected_tools)
+            if not wholly:
+                collections.append(None)
+                continue
+            inputs, absent, metadata, cache, selected_tools, env = support(wholly)
+            collection = Unit(
+                suite.name,
+                wholly,
+                sorted(inputs),
+                sorted(absent),
+                cache,
+                sorted(metadata),
+                env=sorted(env),
+                tools=sorted(selected_tools),
+                tool_links=tool_context.project_links(tools, sorted(selected_tools)),
+            )
+            validate_scope(root, collection)
+            collections.append(collection)
+        pool = (
+            Unit(
+                "pool",
+                [],
+                sorted(pool_inputs),
+                sorted(pool_absent),
+                True,
+                tools=sorted(pool_tools),
+                tool_links=tool_context.project_links(tools, sorted(pool_tools)),
+            )
+            if pool_inputs
+            else None
         )
-        if pool_inputs
-        else None
-    )
-    # Every scoped view is a subset of the pool, so run parses nothing plan has not bounded.
-    scans = {} if pool is None else discovery.pool(pool)
-    for scan in scans.values():
-        # Freezing refuses a declared source that changed after it was parsed.
-        hashes[scan.file] = scan.sha256
+        # Every scoped view is a subset of the pool, so run parses nothing plan has not bounded.
+        scans = {} if pool is None else discovery.pool(pool)
+        for scan in scans.values():
+            # Freezing refuses a declared source that changed after it was parsed.
+            hashes[scan.file] = scan.sha256
+    finally:
+        if graph is not None:
+            graph.close_readers()
     return Manifest(
         root,
         raw,

@@ -13,31 +13,36 @@ bounded canonical project inputs for Bubblewrap views.
 
 import ast
 import fnmatch
-import hashlib
-import json
 import os
 import posixpath
 import stat as stat_mod
-import tempfile
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
 from . import markers
+from .dep_graph_store import (
+    SnapshotStore,
+    SummaryStore,
+    VerifiedDiskReader,
+    compute_config_digest,
+    compute_tree_digest,
+    is_digest,
+)
 from .model import (
     MAX_INPUT_PATHS,
     DeclarationError,
+    InfrastructureError,
     canonical_path,
     environment_names,
     excluded_namespace,
     mapping,
-    regular_bytes,
     relative,
     sequence,
 )
 from .result import owner_identity
 
-CACHE_VERSION = "dep-graph-summary-v2"
+CACHE_VERSION = "dep-graph-summary-v3"
 MODULE_NODE = "<module>"
 MAX_EDGES = 16_384
 MAX_EDGE_TARGETS = 256
@@ -90,6 +95,7 @@ class DepGraphConfig:
     edges: dict[tuple[str, str], tuple[str, ...]]
     overrides: dict[tuple[str, str | None], OverrideSpec]
     python_functions: tuple[str, ...] = ("test_*",)
+    cache_dir: str | None = None
 
 
 @dataclass(frozen=True)
@@ -130,6 +136,10 @@ class _FileSummary:
     pytest_plugins: tuple[str, ...]
     defs: dict[str, _NodeSummary]
     classes: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    source_bytes: int = 0
+    node_count: int = 0
+    max_depth: int = 0
+    marker_rows: tuple[dict, ...] | None = None
 
 
 def _valid_def_name(name, *, allow_module=True):
@@ -162,14 +172,15 @@ def _has_symlink_component(root: Path, rel: str) -> bool:
     return any((root / Path(*parts[:depth])).is_symlink() for depth in range(1, len(parts) + 1))
 
 
-def _follow_safe_symlink_chain(
+def _follow_safe_symlink_details(
     root: Path,
     rel: str,
     excluded: set[str],
     excluded_memo: dict | None = None,
-) -> list[str] | None:
-    """Follow leaf symlinks inside root, returning every link plus final target or None if unsafe."""
+) -> tuple[list[str], list[tuple[str, str]]] | None:
+    """Follow leaf symlinks inside root, returning (chain, link_pairs) or None if unsafe."""
     chain: list[str] = []
+    link_pairs: list[tuple[str, str]] = []
     seen: set[str] = set()
     cur = rel
     root_str = str(root)
@@ -200,12 +211,24 @@ def _follow_safe_symlink_chain(
                 return None
             if os.path.isabs(text) or "\x00" in text:
                 return None
+            link_pairs.append((cur, text))
             cur = posixpath.normpath(posixpath.join(posixpath.dirname(cur), text))
             continue
         if stat_mod.S_ISREG(st.st_mode):
             chain.append(cur)
-            return chain
+            return chain, link_pairs
         return None
+
+
+def _follow_safe_symlink_chain(
+    root: Path,
+    rel: str,
+    excluded: set[str],
+    excluded_memo: dict | None = None,
+) -> list[str] | None:
+    """Follow leaf symlinks inside root, returning every link plus final target or None if unsafe."""
+    details = _follow_safe_symlink_details(root, rel, excluded, excluded_memo)
+    return None if details is None else details[0]
 
 
 def _is_type_checking_guard(test):
@@ -505,31 +528,59 @@ def _register_def(defs: dict[str, _NodeSummary], name: str, node: _NodeSummary):
         defs[name] = node
 
 
-def extract_file_summary(content: bytes, sha256: str) -> tuple[_FileSummary, int]:
+def extract_file_summary(
+    content: bytes,
+    sha256: str,
+    *,
+    parsed_tree=None,
+    node_count: int | None = None,
+    max_depth: int | None = None,
+    marker_rows: tuple[dict, ...] | None = None,
+) -> tuple[_FileSummary, int]:
     """Parse bounded Python bytes into a path-independent definition summary and node count."""
     if len(content) > markers.MAX_SOURCE:
         raise DeclarationError(markers.oversize_message())
-    try:
-        tree = ast.parse(content)
-    except (SyntaxError, ValueError, RecursionError, MemoryError) as exc:
-        raise DeclarationError("cannot parse Python source for dependency graph") from exc
-
-    node_count = 0
-    pending = [(tree, 0)]
-    while pending:
-        node, depth = pending.pop()
-        node_count += 1
+    if parsed_tree is None:
+        try:
+            tree = ast.parse(content)
+        except (SyntaxError, ValueError, RecursionError, MemoryError) as exc:
+            raise DeclarationError("cannot parse Python source for dependency graph") from exc
+        node_count = 0
+        max_depth = 0
+        has_telescope_attr = False
+        pending = [(tree, 0)]
+        while pending:
+            node, depth = pending.pop()
+            node_count += 1
+            if node_count > markers.MAX_NODES:
+                raise DeclarationError(
+                    f"Python syntax exceeds the static discovery limit of {markers.MAX_NODES:,} AST nodes"
+                    " per file"
+                )
+            if depth > markers.MAX_DEPTH:
+                raise DeclarationError(
+                    f"Python syntax exceeds the static discovery depth limit of {markers.MAX_DEPTH}"
+                )
+            if depth > max_depth:
+                max_depth = depth
+            if isinstance(node, ast.Attribute) and node.attr == "telescope":
+                has_telescope_attr = True
+            for child in ast.iter_child_nodes(node):
+                pending.append((child, depth + 1))
+        if marker_rows is None and not has_telescope_attr:
+            marker_rows = ()
+    else:
+        tree = parsed_tree
+        assert node_count is not None and max_depth is not None
         if node_count > markers.MAX_NODES:
             raise DeclarationError(
                 f"Python syntax exceeds the static discovery limit of {markers.MAX_NODES:,} AST nodes"
                 " per file"
             )
-        if depth > markers.MAX_DEPTH:
+        if max_depth > markers.MAX_DEPTH:
             raise DeclarationError(
                 f"Python syntax exceeds the static discovery depth limit of {markers.MAX_DEPTH}"
             )
-        for child in ast.iter_child_nodes(node):
-            pending.append((child, depth + 1))
 
     top_imports = []
     mod_refs = set()
@@ -756,6 +807,10 @@ def extract_file_summary(content: bytes, sha256: str) -> tuple[_FileSummary, int
             pytest_plugins=tuple(dict.fromkeys(pytest_plugins)),
             defs=defs,
             classes=classes,
+            source_bytes=len(content),
+            node_count=node_count,
+            max_depth=max_depth,
+            marker_rows=marker_rows,
         ),
         node_count,
     )
@@ -765,6 +820,10 @@ def _summary_to_json(summary: _FileSummary) -> dict:
     return {
         "version": CACHE_VERSION,
         "sha256": summary.sha256,
+        "source_bytes": summary.source_bytes,
+        "node_count": summary.node_count,
+        "max_depth": summary.max_depth,
+        "marker_rows": None if summary.marker_rows is None else list(summary.marker_rows),
         "top_imports": list(summary.top_imports),
         "all_exports": None if summary.all_exports is None else list(summary.all_exports),
         "pytest_plugins": list(summary.pytest_plugins),
@@ -811,8 +870,13 @@ def _valid_import_list(items) -> tuple[dict, ...] | None:
 
 
 def _valid_str_list(items) -> tuple[str, ...] | None:
-    if type(items) is not list or any(type(x) is not str for x in items):
+    if type(items) is not list:
         return None
+    if not items:
+        return ()
+    for item in items:
+        if type(item) is not str:
+            return None
     return tuple(items)
 
 
@@ -891,6 +955,28 @@ def _summary_from_json(data: dict, expected_sha: str) -> _FileSummary | None:
             methods=methods,
             has_usefixtures=row["has_usefixtures"],
         )
+    source_bytes = data.get("source_bytes")
+    node_count = data.get("node_count")
+    max_depth = data.get("max_depth")
+    if (
+        type(source_bytes) is not int
+        or source_bytes < 0
+        or source_bytes > markers.MAX_SOURCE
+        or type(node_count) is not int
+        or node_count < 1
+        or node_count > markers.MAX_NODES
+        or type(max_depth) is not int
+        or max_depth < 0
+        or max_depth > markers.MAX_DEPTH
+    ):
+        return None
+    raw_markers = data.get("marker_rows")
+    if raw_markers is None:
+        marker_rows = None
+    else:
+        marker_rows = markers.valid_rows(raw_markers)
+        if marker_rows is None:
+            return None
     if MODULE_NODE not in defs:
         return None
     return _FileSummary(
@@ -900,6 +986,10 @@ def _summary_from_json(data: dict, expected_sha: str) -> _FileSummary | None:
         pytest_plugins=pytest_plugins,
         defs=defs,
         classes=classes,
+        source_bytes=source_bytes,
+        node_count=node_count,
+        max_depth=max_depth,
+        marker_rows=marker_rows,
     )
 
 
@@ -945,6 +1035,24 @@ def _default_python_roots(root: Path, suites, excluded: set[str]) -> tuple[str, 
     return tuple(roots)
 
 
+def validate_cache_dir_setting(value, label: str, *, allow_pathlike: bool = False) -> str:
+    """Validate a configured or supplied dependency-graph cache directory path string."""
+    if isinstance(value, bool) or not isinstance(
+        value, (str, os.PathLike) if allow_pathlike else str
+    ):
+        raise DeclarationError(f"{label} requires a nonempty path string")
+    text = os.fspath(value)
+    if not isinstance(text, str) or not text.strip():
+        raise DeclarationError(f"{label} requires a nonempty path string")
+    try:
+        encoded = text.encode("utf-8")
+    except UnicodeError as exc:
+        raise DeclarationError(f"{label} requires valid UTF-8") from exc
+    if len(encoded) > 4096 or any(ord(char) < 32 or ord(char) == 127 for char in text):
+        raise DeclarationError(f"{label} exceeds 4096 bytes or contains control characters")
+    return text
+
+
 def parse_config(
     root: Path,
     raw_spec,
@@ -965,10 +1073,14 @@ def parse_config(
             "python_roots",
             "include_conftest",
             "cache",
+            "cache_dir",
             "edges",
             "overrides",
         },
     )
+    cfg_cache_dir = None
+    if "cache_dir" in spec:
+        cfg_cache_dir = validate_cache_dir_setting(spec["cache_dir"], "dependency_graph.cache_dir")
     enabled = spec.get("enabled", True)
     if type(enabled) is not bool:
         raise DeclarationError("dependency_graph.enabled must be a boolean")
@@ -1157,7 +1269,45 @@ def parse_config(
         edges=edges,
         overrides=overrides,
         python_functions=tuple(python_functions),
+        cache_dir=cfg_cache_dir,
     )
+
+
+def resolve_dep_graph_cache_path(
+    root: Path,
+    *,
+    cache_dir: Path | None,
+    config_cache_dir: str | None,
+    dep_graph_cache_dir,
+) -> tuple[Path | None, list[str]]:
+    """Resolve effective dependency-graph cache dir and any in-project excluded paths."""
+    if dep_graph_cache_dir is not None:
+        text = validate_cache_dir_setting(
+            dep_graph_cache_dir, "dep_graph_cache_dir", allow_pathlike=True
+        )
+        raw_path = Path(text)
+        abs_raw = Path(os.path.abspath(raw_path))
+        resolved = raw_path.resolve()
+    elif config_cache_dir is not None:
+        text = validate_cache_dir_setting(config_cache_dir, "dependency_graph.cache_dir")
+        raw_path = Path(text) if os.path.isabs(text) else root / text
+        abs_raw = Path(os.path.abspath(raw_path))
+        resolved = raw_path.resolve()
+    elif cache_dir is not None:
+        resolved = Path(cache_dir).resolve() / "dep_graph"
+        abs_raw = resolved
+    else:
+        return None, []
+
+    if resolved == root or abs_raw == root:
+        raise DeclarationError("dependency graph cache directory cannot be the project root")
+    extra_excluded: list[str] = []
+    for candidate in (abs_raw, resolved):
+        if candidate.is_relative_to(root):
+            rel = candidate.relative_to(root).as_posix()
+            if rel and rel not in extra_excluded:
+                extra_excluded.append(rel)
+    return resolved, extra_excluded
 
 
 class DependencyGraph:
@@ -1168,7 +1318,8 @@ class DependencyGraph:
         root: Path,
         config: DepGraphConfig,
         *,
-        cache_dir: Path | None,
+        cache_dir: Path | None = None,
+        dep_graph_cache_dir: Path | None = None,
         excluded: set[str],
         budget: list[int],
         max_visits: int,
@@ -1179,8 +1330,13 @@ class DependencyGraph:
     ):
         self.root = root
         self.config = config
+        resolved_dir = (
+            dep_graph_cache_dir
+            if dep_graph_cache_dir is not None
+            else (cache_dir / "dep_graph" if cache_dir is not None else None)
+        )
         self.cache_dir = (
-            cache_dir / "dep_graph" if (cache_dir and config.cache and use_cache) else None
+            resolved_dir if (resolved_dir is not None and config.cache and use_cache) else None
         )
         self.excluded = excluded
         self.budget = budget
@@ -1220,12 +1376,32 @@ class DependencyGraph:
             () if r == "." else tuple(r.split("/")) for r in config.python_roots
         )
         self._owner_maps: dict[str, dict[str, str]] = {}
+        self._file_defs_cache: dict[str, tuple[str, ...]] = {}
         self._override_by_owner: dict[str, dict[str, tuple[int, OverrideSpec]]] = {}
-        self._closure_cache: dict[tuple[str, tuple[str, ...]], tuple[tuple[str, ...], dict]] = {}
+        self._closure_cache: dict[tuple, tuple[tuple[str, ...], dict]] = {}
+        self._raw_closure_cache: dict[tuple, tuple[tuple[str, ...], tuple[str, ...]]] = {}
         self._total_source = 0
         self._total_nodes = 0
+        self._counted_targets: set[str] = set()
         self.cache_hits = 0
         self.cache_misses = 0
+        self.snapshot_hit = False
+        self.tree_digest: str | None = None
+        self.config_digest = compute_config_digest(config, CACHE_VERSION)
+        self._loaded_from_snapshot = False
+        self._snapshot_dirty = False
+        self._scanned_regular: dict[str, str] = {}
+        self._scanned_links: dict[str, str] = {}
+        self._absent_probes: set[str] = set()
+        self._covered_files: set[str] = set()
+        self._verified_regular: dict[str, tuple[str, int, bytes | None]] = {}
+        self._preloaded_by_sha: dict[str, _FileSummary] = {}
+        self._file_meta_cache: dict[str, list] = {}
+        self._ordinary_meta: dict[str, list] = {}
+        self._parsed_cache: dict[str, tuple[object, int, int, tuple[dict, ...]]] = {}
+        self._disk_reader = VerifiedDiskReader(self.root, self.excluded, self._excluded_memo)
+        self._summary_store = SummaryStore(self.cache_dir) if self.cache_dir is not None else None
+        self._snapshot_store = SnapshotStore(self.cache_dir) if self.cache_dir is not None else None
         for (ov_file, ov_def), ov in config.overrides.items():
             if ov_def is not None:
                 parts = ov_def.split(".")
@@ -1234,13 +1410,614 @@ class DependencyGraph:
                     ov,
                 )
 
+    def set_scope_metadata(self, bundles: dict, distributions: dict) -> None:
+        self._bundles = bundles
+        self._distributions = distributions
+
+    def close_readers(self) -> None:
+        self._disk_reader.close()
+        if self._summary_store is not None:
+            self._summary_store.close_reader()
+
     def _safe_symlink_chain(self, filename: str) -> tuple[str, ...] | None:
         if filename in self._symlink_cache:
             return self._symlink_cache[filename]
-        chain = _follow_safe_symlink_chain(self.root, filename, self.excluded, self._excluded_memo)
-        result = None if chain is None else tuple(chain)
+        details = _follow_safe_symlink_details(
+            self.root, filename, self.excluded, self._excluded_memo
+        )
+        if details is None:
+            self._symlink_cache[filename] = None
+            self._absent_probes.add(filename)
+            return None
+        chain, link_pairs = details
+        result = tuple(chain)
+        for link_rel, link_text in link_pairs:
+            self._scanned_links[link_rel] = link_text
         self._symlink_cache[filename] = result
         return result
+
+    def _safe_absent_check(self, rel: str) -> bool:
+        if not self._disk_reader.lexists(rel):
+            return True
+        return (
+            _follow_safe_symlink_details(self.root, rel, self.excluded, self._excluded_memo) is None
+        )
+
+    def _verify_manifest_on_disk(
+        self,
+        manifest_obj: dict,
+        disk_reg_checked: dict,
+        disk_lnk_checked: dict,
+        disk_abs_checked: dict,
+    ) -> bool:
+        for item in manifest_obj["scanned_files"]:
+            rel, sha, link = item
+            if excluded_namespace(self.root, rel, self.excluded, self._excluded_memo):
+                return False
+            if link is None:
+                if rel in disk_reg_checked:
+                    cached = disk_reg_checked[rel]
+                else:
+                    res = self._disk_reader.read_regular(
+                        rel, markers.MAX_SOURCE, oversize_msg=markers.oversize_message()
+                    )
+                    cached = None if res is None else (res[1], len(res[0]), res[0])
+                    disk_reg_checked[rel] = cached
+                if cached is None or cached[0] != sha:
+                    return False
+            else:
+                if rel in disk_lnk_checked:
+                    actual_link = disk_lnk_checked[rel]
+                else:
+                    actual_link = self._disk_reader.read_link(rel)
+                    disk_lnk_checked[rel] = actual_link
+                if actual_link != link:
+                    return False
+        for rel in manifest_obj["absent_probes"]:
+            if rel in disk_abs_checked:
+                is_absent = disk_abs_checked[rel]
+            else:
+                is_absent = self._safe_absent_check(rel)
+                disk_abs_checked[rel] = is_absent
+            if not is_absent:
+                return False
+        return True
+
+    def _restore_snapshot(
+        self,
+        manifest_obj: dict,
+        graph_obj: dict,
+        disk_reg_checked: dict,
+        disk_lnk_checked: dict,
+    ) -> bool:
+        scanned_regular: dict[str, str] = {}
+        scanned_links: dict[str, str] = {}
+        for rel, sha, link in manifest_obj["scanned_files"]:
+            if link is None:
+                scanned_regular[rel] = sha
+            else:
+                scanned_links[rel] = link
+        scanned_paths_set = set(scanned_regular) | set(scanned_links)
+        if set(scanned_regular) & set(scanned_links):
+            return False
+
+        raw_meta = graph_obj.get("file_meta")
+        if type(raw_meta) is not dict:
+            return False
+        file_meta: dict[str, list] = {}
+        for fname, entry in raw_meta.items():
+            if (
+                not canonical_path(fname)
+                or type(entry) is not list
+                or len(entry) != 5
+                or not is_digest(entry[0])
+            ):
+                return False
+            sb, nc, md, raw_rows = entry[1], entry[2], entry[3], entry[4]
+            if (
+                type(sb) is not int
+                or type(nc) is not int
+                or type(md) is not int
+                or sb < 0
+                or nc <= 0
+                or md < 0
+                or (raw_rows is not None and type(raw_rows) is not list)
+            ):
+                return False
+            file_meta[fname] = entry
+
+        raw_chains = graph_obj.get("symlink_chains")
+        if type(raw_chains) is not list:
+            return False
+        symlink_cache: dict[str, tuple[str, ...] | None] = {
+            p: None for p in manifest_obj["absent_probes"]
+        }
+        for entry in raw_chains:
+            if type(entry) is not list or len(entry) != 2:
+                return False
+            rel, chain = entry
+            if (
+                not canonical_path(rel)
+                or type(chain) is not list
+                or not chain
+                or any(not canonical_path(c) or c not in scanned_paths_set for c in chain)
+                or chain[-1] not in scanned_regular
+            ):
+                return False
+            symlink_cache[rel] = tuple(chain)
+
+        # Ensure every loaded file entry's target matches scanned_regular and disk bytes.
+        for fname, entry in file_meta.items():
+            chain = symlink_cache.get(fname)
+            if chain is None or scanned_regular.get(chain[-1]) != entry[0]:
+                return False
+
+        raw_ftm = graph_obj.get("file_to_module")
+        raw_pkg_of = graph_obj.get("package_of")
+        raw_pkg_init = graph_obj.get("package_inits")
+        raw_mods = graph_obj.get("modules")
+        raw_conftests = graph_obj.get("conftest_dirs")
+        raw_syms = graph_obj.get("symbol_resolutions")
+        raw_top = graph_obj.get("top_imports")
+        raw_fx = graph_obj.get("fixture_indices")
+        raw_entries = graph_obj.get("test_entries")
+        raw_owners = graph_obj.get("owner_maps")
+        raw_neighbors = graph_obj.get("static_neighbors")
+        raw_pool = graph_obj.get("closure_pool")
+        raw_sc = graph_obj.get("static_closures")
+        raw_rc = graph_obj.get("raw_closures")
+        if any(
+            type(x) is not expected
+            for x, expected in (
+                (raw_ftm, dict),
+                (raw_pkg_of, dict),
+                (raw_pkg_init, dict),
+                (raw_mods, list),
+                (raw_conftests, dict),
+                (raw_syms, list),
+                (raw_top, dict),
+                (raw_fx, dict),
+                (raw_entries, dict),
+                (raw_owners, dict),
+                (raw_neighbors, list),
+                (raw_pool, list),
+                (raw_sc, list),
+                (raw_rc, list),
+            )
+        ):
+            return False
+
+        def _valid_pair_list(val) -> tuple[tuple[str, str], ...] | None:
+            if type(val) is not list:
+                return None
+            out = []
+            for item in val:
+                if (
+                    type(item) is not list
+                    or len(item) != 2
+                    or type(item[0]) is not str
+                    or type(item[1]) is not str
+                ):
+                    return None
+                out.append((item[0], item[1]))
+            return tuple(out)
+
+        file_to_module: dict[str, tuple[str, bool] | None] = {}
+        for k, v in raw_ftm.items():
+            if type(k) is not str:
+                return False
+            if v is None:
+                file_to_module[k] = None
+            elif type(v) is list and len(v) == 2 and type(v[0]) is str and type(v[1]) is bool:
+                file_to_module[k] = (v[0], v[1])
+            else:
+                return False
+
+        package_of: dict[str, str] = {}
+        for k, v in raw_pkg_of.items():
+            if type(k) is not str or type(v) is not str:
+                return False
+            package_of[k] = v
+
+        package_inits: dict[str, tuple[str, ...]] = {}
+        for k, v in raw_pkg_init.items():
+            if type(k) is not str:
+                return False
+            sv = _valid_str_list(v)
+            if sv is None:
+                return False
+            package_inits[k] = sv
+
+        module_cache: dict[tuple[str, str | None], str | None] = {}
+        for entry in raw_mods:
+            if type(entry) is not list or len(entry) != 3:
+                return False
+            mn, imp_d, fnd = entry
+            if (
+                type(mn) is not str
+                or (imp_d is not None and type(imp_d) is not str)
+                or (fnd is not None and type(fnd) is not str)
+            ):
+                return False
+            module_cache[(mn, imp_d)] = fnd
+
+        conftest_dirs: dict[str, tuple[str, ...]] = {}
+        for k, v in raw_conftests.items():
+            if type(k) is not str:
+                return False
+            sv = _valid_str_list(v)
+            if sv is None:
+                return False
+            conftest_dirs[k] = sv
+
+        symbol_cache: dict[tuple[str, str], tuple[tuple[str, str], ...]] = {}
+        for entry in raw_syms:
+            if type(entry) is not list or len(entry) != 3:
+                return False
+            tf, sym, pairs = entry
+            if type(tf) is not str or type(sym) is not str:
+                return False
+            pl = _valid_pair_list(pairs)
+            if pl is None:
+                return False
+            symbol_cache[(tf, sym)] = pl
+
+        top_imports_cache = {}
+        for k, v in raw_top.items():
+            if type(k) is not str or type(v) is not list or len(v) != 3:
+                return False
+            edges_p = _valid_pair_list(v[0])
+            if edges_p is None or type(v[1]) is not dict or type(v[2]) is not dict:
+                return False
+            syms_out = {}
+            for sk, sv in v[1].items():
+                if type(sk) is not str:
+                    return False
+                spl = _valid_pair_list(sv)
+                if spl is None:
+                    return False
+                syms_out[sk] = spl
+            mods_out = {}
+            for mk, mv in v[2].items():
+                if type(mk) is not str or type(mv) is not str:
+                    return False
+                mods_out[mk] = mv
+            top_imports_cache[k] = (edges_p, syms_out, mods_out)
+
+        fixture_index_cache = {}
+        for k, v in raw_fx.items():
+            if type(k) is not str or type(v) is not list or len(v) != 3:
+                return False
+            by_name_raw, auto_raw, supp_raw = v
+            if type(by_name_raw) is not dict:
+                return False
+            by_name = {}
+            for fk, fv in by_name_raw.items():
+                if type(fk) is not str:
+                    return False
+                fpl = _valid_pair_list(fv)
+                if fpl is None:
+                    return False
+                by_name[fk] = list(fpl)
+            auto_pl = _valid_pair_list(auto_raw)
+            supp_sl = _valid_str_list(supp_raw)
+            if auto_pl is None or supp_sl is None:
+                return False
+            fixture_index_cache[k] = (by_name, auto_pl, supp_sl)
+
+        test_entry_cache: dict[str, frozenset[tuple[str, str]]] = {}
+        for k, v in raw_entries.items():
+            if type(k) is not str:
+                return False
+            pl = _valid_pair_list(v)
+            if pl is None:
+                return False
+            test_entry_cache[k] = frozenset(pl)
+
+        owner_maps: dict[str, dict[str, str]] = {}
+        for k, v in raw_owners.items():
+            if type(k) is not str or type(v) is not dict:
+                return False
+            omap = {}
+            for dk, dv in v.items():
+                if type(dk) is not str or type(dv) is not str:
+                    return False
+                omap[dk] = dv
+            owner_maps[k] = omap
+
+        raw_file_defs = graph_obj.get("file_defs", {})
+        if type(raw_file_defs) is not dict:
+            return False
+        file_defs_cache: dict[str, tuple[str, ...]] = {}
+        for k, v in raw_file_defs.items():
+            if not canonical_path(k):
+                return False
+            dl = _valid_str_list(v)
+            if dl is None:
+                return False
+            file_defs_cache[k] = dl
+
+        static_neighbors_cache = {}
+        for entry in raw_neighbors:
+            if type(entry) is not list or len(entry) != 4:
+                return False
+            nf, nd, npy, nraw = entry
+            if type(nf) is not str or type(nd) is not str:
+                return False
+            pl = _valid_pair_list(npy)
+            sl = _valid_str_list(nraw)
+            if pl is None or sl is None:
+                return False
+            static_neighbors_cache[(nf, nd)] = (pl, sl)
+
+        pool_static: list[_StaticClosure] = []
+        pool_raw: list[tuple[tuple[str, ...], tuple[str, ...]]] = []
+        for entry in raw_pool:
+            if type(entry) is not list or len(entry) != 2:
+                return False
+            f_sl = _valid_str_list(entry[0])
+            r_sl = _valid_str_list(entry[1])
+            if (
+                f_sl is None
+                or r_sl is None
+                or any(not canonical_path(p) for p in f_sl)
+                or any(f_sl[i] >= f_sl[i + 1] for i in range(len(f_sl) - 1))
+                or any(not s for s in r_sl)
+            ):
+                return False
+            pool_static.append(_StaticClosure(frozenset(f_sl), frozenset(r_sl)))
+            pool_raw.append((f_sl, r_sl))
+
+        static_closure_cache: dict[tuple[str, str], _StaticClosure | None] = {}
+        for entry in raw_sc:
+            if type(entry) is not list or len(entry) != 3:
+                return False
+            sf, sd, cid = entry
+            if type(sf) is not str or type(sd) is not str or type(cid) is not int:
+                return False
+            if cid == -1:
+                static_closure_cache[(sf, sd)] = None
+            elif 0 <= cid < len(pool_static):
+                static_closure_cache[(sf, sd)] = pool_static[cid]
+            else:
+                return False
+
+        raw_closure_cache = {}
+        for entry in raw_rc:
+            if type(entry) is not list or len(entry) != 4:
+                return False
+            tf, sdefs_raw, ee_raw, cid = entry
+            sdefs = _valid_str_list(sdefs_raw)
+            if (
+                type(tf) is not str
+                or sdefs is None
+                or type(ee_raw) is not list
+                or type(cid) is not int
+                or not 0 <= cid < len(pool_raw)
+            ):
+                return False
+            ee_items = []
+            for pair in ee_raw:
+                if (
+                    type(pair) is not list
+                    or len(pair) != 2
+                    or type(pair[0]) is not list
+                    or len(pair[0]) != 2
+                    or type(pair[0][0]) is not str
+                    or type(pair[0][1]) is not str
+                ):
+                    return False
+                tsl = _valid_str_list(pair[1])
+                if tsl is None:
+                    return False
+                ee_items.append(((pair[0][0], pair[0][1]), tsl))
+            raw_closure_cache[(tf, sdefs, tuple(ee_items))] = pool_raw[cid]
+
+        # Enforce verified byte sizes and runtime source/node bounds on restored files.
+        total_source = 0
+        total_nodes = 0
+        counted_targets: set[str] = set()
+        for fname, entry in file_meta.items():
+            target = symlink_cache[fname][-1]
+            reg_info = disk_reg_checked.get(target)
+            sb, nc, md = entry[1], entry[2], entry[3]
+            if reg_info is not None and reg_info[1] != sb:
+                return False
+            if target not in counted_targets:
+                counted_targets.add(target)
+                total_source += sb
+                total_nodes += nc
+                if (
+                    sb > markers.MAX_SOURCE
+                    or nc > markers.MAX_NODES
+                    or md > markers.MAX_DEPTH
+                    or total_source > markers.MAX_TOTAL_SOURCE
+                    or total_nodes > markers.MAX_TOTAL_NODES
+                ):
+                    return False
+
+        # Commit validated state atomically.
+        self._scanned_regular = scanned_regular
+        self._scanned_links = scanned_links
+        self._absent_probes = set(manifest_obj["absent_probes"])
+        self._covered_files = set(manifest_obj["covered_files"])
+        self._summaries = {}
+        self._file_meta_cache = file_meta
+        self._symlink_cache = symlink_cache
+        self._file_to_module = file_to_module
+        self._package_of_cache = package_of
+        self._package_init_cache = package_inits
+        self._module_cache = module_cache
+        self._conftest_dir_cache = conftest_dirs
+        self._symbol_cache = symbol_cache
+        self._top_imports_cache = top_imports_cache
+        self._fixture_index_cache = fixture_index_cache
+        self._test_entry_cache = test_entry_cache
+        self._owner_maps = owner_maps
+        self._file_defs_cache = file_defs_cache
+        self._static_neighbors_cache = static_neighbors_cache
+        self._static_closure_cache = static_closure_cache
+        self._raw_closure_cache = raw_closure_cache
+        self._total_source = total_source
+        self._total_nodes = total_nodes
+        self._counted_targets = counted_targets
+        self.cache_hits += len(file_meta)
+        for rel in scanned_regular:
+            cached = disk_reg_checked.get(rel)
+            if cached is not None:
+                self._verified_regular[rel] = (cached[0], cached[1], None)
+        return True
+
+    def preload_cache(self, inventory: list[str] | set[str]) -> None:
+        """Attempt lock-free snapshot reuse, or batch-preload unchanged AST summaries."""
+        if self._snapshot_store is None or self._summary_store is None:
+            return
+        heads = self._snapshot_store.read_heads(self.config_digest)
+        if not heads:
+            return
+        inv_set = set(inventory)
+        disk_reg_checked: dict[str, tuple[str, int, bytes | None] | None] = {}
+        disk_lnk_checked: dict[str, str | None] = {}
+        disk_abs_checked: dict[str, bool] = {}
+        first_candidate_shas: list[str] = []
+        best_partial = None
+
+        for cand_td in heads:
+            res = self._snapshot_store.read_snapshot_manifest(cand_td, self.config_digest)
+            if res is None:
+                continue
+            manifest_obj, graph_token = res
+            if not first_candidate_shas:
+                first_candidate_shas = [
+                    item[1] for item in manifest_obj["scanned_files"] if item[2] is None
+                ]
+            if not self._verify_manifest_on_disk(
+                manifest_obj, disk_reg_checked, disk_lnk_checked, disk_abs_checked
+            ):
+                continue
+            graph_obj = SnapshotStore.decode_graph(graph_token)
+            if graph_obj is None:
+                continue
+            covered_set = set(manifest_obj["covered_files"])
+            if inv_set <= covered_set:
+                if self._restore_snapshot(
+                    manifest_obj, graph_obj, disk_reg_checked, disk_lnk_checked
+                ):
+                    self.snapshot_hit = True
+                    self.tree_digest = cand_td
+                    self._loaded_from_snapshot = True
+                    self._snapshot_dirty = False
+                    return
+            elif best_partial is None or (
+                len(covered_set),
+                len(manifest_obj["scanned_files"]),
+            ) > (
+                len(best_partial[0]["covered_files"]),
+                len(best_partial[0]["scanned_files"]),
+            ):
+                best_partial = (manifest_obj, graph_obj, cand_td)
+
+        if best_partial is not None:
+            manifest_obj, graph_obj, _ = best_partial
+            if self._restore_snapshot(manifest_obj, graph_obj, disk_reg_checked, disk_lnk_checked):
+                self.snapshot_hit = False
+                self._loaded_from_snapshot = True
+                self._snapshot_dirty = True
+                return
+
+        # Snapshot missed: preserve already-verified hashes (without keeping large buffers)
+        # and batch-load unchanged AST summaries in one SQLite query.
+        for rel, val in disk_reg_checked.items():
+            if val is not None:
+                self._verified_regular[rel] = (val[0], val[1], None)
+        batch_shas = set(first_candidate_shas)
+        for val in disk_reg_checked.values():
+            if val is not None:
+                batch_shas.add(val[0])
+        if batch_shas:
+            self._preloaded_by_sha = self._summary_store.load_batch(
+                batch_shas, CACHE_VERSION, _summary_from_json
+            )
+
+    def cached_marker_scan(
+        self, filename: str
+    ) -> tuple[str, int, int, int, tuple[dict, ...]] | None:
+        """Return verified cached marker scan metadata if already read on disk this run."""
+        if filename not in self._verified_regular:
+            return None
+        sha, byte_size, _ = self._verified_regular[filename]
+        summ = self._summaries.get(filename)
+        if summ is not None:
+            if summ.marker_rows is None or summ.sha256 != sha:
+                return None
+            return (sha, byte_size, summ.node_count, summ.max_depth, summ.marker_rows)
+        meta = self._file_meta_cache.get(filename)
+        if meta is None or meta[0] != sha or meta[4] is None:
+            return None
+        raw_rows = meta[4]
+        rows = () if raw_rows == [] else markers.valid_rows(raw_rows)
+        if rows is None:
+            return None
+        return (sha, byte_size, meta[2], meta[3], rows)
+
+    def lookup_cached_summary_for_markers(
+        self, filename: str, sha: str
+    ) -> tuple[int, int, tuple[dict, ...]] | None:
+        """Look up preloaded/cached marker rows by verified SHA-256 without counting hits twice."""
+        if self.cache_dir is None:
+            return None
+        cached = self._preloaded_by_sha.get(sha)
+        if cached is None and self._summary_store is not None:
+            cached = self._summary_store.get(sha, CACHE_VERSION, _summary_from_json)
+            if cached is not None:
+                self._preloaded_by_sha[sha] = cached
+        if cached is None or cached.marker_rows is None:
+            return None
+        return cached.node_count, cached.max_depth, cached.marker_rows
+
+    def record_parsed_ast(
+        self, sha: str, tree, node_count: int, max_depth: int, rows: tuple[dict, ...]
+    ) -> None:
+        self._parsed_cache[sha] = (tree, node_count, max_depth, rows)
+
+    def record_discovered_file(
+        self,
+        filename: str,
+        sha: str,
+        byte_size: int,
+        node_count: int,
+        max_depth: int,
+        rows: tuple[dict, ...],
+    ) -> None:
+        """Record verified inventory scan bytes and markers so ordinary files can hit snapshots."""
+        if filename not in self._verified_regular:
+            self._verified_regular[filename] = (sha, byte_size, None)
+        if filename not in self._symlink_cache:
+            self._symlink_cache[filename] = (filename,)
+        if filename not in self._scanned_regular:
+            self._scanned_regular[filename] = sha
+        if filename not in self._ordinary_meta:
+            self._ordinary_meta[filename] = [sha, byte_size, node_count, max_depth, list(rows)]
+
+    def mark_ordinary_covered(self, filenames: list[str] | tuple[str, ...]) -> None:
+        """Record verified ordinary test files as covered by the graph snapshot."""
+        for filename in filenames:
+            if filename not in self._symlink_cache:
+                self._symlink_cache[filename] = (filename,)
+            meta = self._ordinary_meta.get(filename) or self._file_meta_cache.get(filename)
+            if meta is not None and filename not in self._scanned_regular:
+                self._scanned_regular[filename] = meta[0]
+            if filename not in self._covered_files:
+                self._covered_files.add(filename)
+                self._snapshot_dirty = True
+
+    def attach_marker_rows(self, filename: str, sha: str, rows: tuple[dict, ...]) -> None:
+        summ = self._summaries.get(filename)
+        if summ is not None and summ.sha256 == sha and summ.marker_rows is None:
+            summ.marker_rows = rows
+            if self.cache_dir is not None:
+                self._pending_cache_writes[sha] = summ
+                self._snapshot_dirty = True
 
     def _module_info_for_file(self, filename: str) -> tuple[str, bool] | None:
         if filename in self._file_to_module:
@@ -1261,83 +2038,254 @@ class DependencyGraph:
         self._file_to_module[filename] = info
         return info
 
-    def _cache_path(self, sha256: str) -> Path | None:
-        if self.cache_dir is None:
-            return None
-        return self.cache_dir / sha256[:2] / f"{sha256}.json"
+    def _build_snapshot_payload(self) -> tuple[str, dict, dict] | None:
+        # Ensure every regular target recorded in _symlink_cache has its SHA verified in _scanned_regular
+        # so probed-but-unsummarized files (e.g. package __init__.py or discover=False edge targets)
+        # restore cleanly without failing snapshot verification.
+        for chain in self._symlink_cache.values():
+            if chain is None:
+                continue
+            target = chain[-1]
+            if target not in self._scanned_regular:
+                verified = self._verified_regular.get(target)
+                if verified is not None:
+                    self._scanned_regular[target] = verified[0]
+                else:
+                    res = self._disk_reader.read_regular(
+                        target, markers.MAX_SOURCE, oversize_msg=markers.oversize_message()
+                    )
+                    if res is None:
+                        return None
+                    raw_bytes, sha = res
+                    self._verified_regular[target] = (sha, len(raw_bytes), None)
+                    self._scanned_regular[target] = sha
+        scanned_files = sorted(
+            [
+                *[
+                    [rel, sha, None]
+                    for rel, sha in self._scanned_regular.items()
+                    if rel not in self._scanned_links
+                ],
+                *[[rel, "", link] for rel, link in self._scanned_links.items()],
+            ],
+            key=lambda item: item[0],
+        )
+        absent_probes = sorted(self._absent_probes)
+        covered_files = sorted(self._covered_files)
+        tree_digest = compute_tree_digest(self.config_digest, scanned_files, absent_probes)
+        manifest_obj = {
+            "version": "dep-graph-snapshot-v1",
+            "tree_digest": tree_digest,
+            "config_digest": self.config_digest,
+            "scanned_files": scanned_files,
+            "absent_probes": absent_probes,
+            "covered_files": covered_files,
+        }
+
+        closure_pool: list[list[list[str]]] = []
+        pool_index: dict[tuple[tuple[str, ...], tuple[str, ...]], int] = {}
+
+        def intern_closure(files_iter, raw_iter) -> int:
+            f_tuple = tuple(sorted(files_iter))
+            r_tuple = tuple(sorted(raw_iter))
+            key = (f_tuple, r_tuple)
+            idx = pool_index.get(key)
+            if idx is None:
+                idx = len(closure_pool)
+                pool_index[key] = idx
+                closure_pool.append([list(f_tuple), list(r_tuple)])
+            return idx
+
+        file_meta: dict[str, list] = dict(self._ordinary_meta)
+        file_meta.update(self._file_meta_cache)
+        for fname, summ in self._summaries.items():
+            file_meta[fname] = [
+                summ.sha256,
+                summ.source_bytes,
+                summ.node_count,
+                summ.max_depth,
+                None if summ.marker_rows is None else list(summ.marker_rows),
+            ]
+
+        static_closures_out = []
+        for (sf, sd), cl in self._static_closure_cache.items():
+            cid = -1 if cl is None else intern_closure(cl.files, cl.raw_inputs)
+            static_closures_out.append([sf, sd, cid])
+
+        raw_closures_out = []
+        for (tf, sdefs, ee_key), (py_files, raw_items) in self._raw_closure_cache.items():
+            cid = intern_closure(py_files, raw_items)
+            ee_list = [[[of, od], list(tgts)] for (of, od), tgts in ee_key]
+            raw_closures_out.append([tf, list(sdefs), ee_list, cid])
+
+        graph_obj = {
+            "file_meta": file_meta,
+            "symlink_chains": [
+                [rel, list(chain)]
+                for rel, chain in self._symlink_cache.items()
+                if chain is not None
+            ],
+            "file_to_module": {
+                k: (None if v is None else [v[0], v[1]]) for k, v in self._file_to_module.items()
+            },
+            "package_of": dict(self._package_of_cache),
+            "package_inits": {k: list(v) for k, v in self._package_init_cache.items()},
+            "modules": [[mn, imp_d, fnd] for (mn, imp_d), fnd in self._module_cache.items()],
+            "conftest_dirs": {k: list(v) for k, v in self._conftest_dir_cache.items()},
+            "symbol_resolutions": [
+                [tf, sym, [[pf, pd] for pf, pd in res]]
+                for (tf, sym), res in self._symbol_cache.items()
+            ],
+            "top_imports": {
+                k: [
+                    [[ef, ed] for ef, ed in edges],
+                    {sk: [[sf, sd] for sf, sd in sv] for sk, sv in syms.items()},
+                    dict(mods),
+                ]
+                for k, (edges, syms, mods) in self._top_imports_cache.items()
+            },
+            "fixture_indices": {
+                k: [
+                    {fk: [[cf, cd] for cf, cd in fv] for fk, fv in by_name.items()},
+                    [[af, ad] for af, ad in autouse],
+                    list(support),
+                ]
+                for k, (by_name, autouse, support) in self._fixture_index_cache.items()
+            },
+            "test_entries": {
+                k: [[tf, td] for tf, td in sorted(v)] for k, v in self._test_entry_cache.items()
+            },
+            "owner_maps": {k: dict(v) for k, v in self._owner_maps.items()},
+            "file_defs": {k: list(v) for k, v in self._file_defs_cache.items()},
+            "static_neighbors": [
+                [nf, nd, [[pf, pd] for pf, pd in py_n], list(raw_n)]
+                for (nf, nd), (py_n, raw_n) in self._static_neighbors_cache.items()
+            ],
+            "closure_pool": closure_pool,
+            "static_closures": static_closures_out,
+            "raw_closures": raw_closures_out,
+        }
+        return tree_digest, manifest_obj, graph_obj
 
     def flush_cache(self) -> None:
-        """Persist buffered per-file AST summaries atomically (called only after publication)."""
-        if self.cache_dir is None or not self._pending_cache_writes:
+        """Persist buffered per-file AST summaries and whole-repo graph snapshot atomically."""
+        if self.cache_dir is None:
             return
-        pending = self._pending_cache_writes
-        self._pending_cache_writes = {}
-        for sha, parsed in pending.items():
-            cached_path = self._cache_path(sha)
-            if cached_path is None:
-                continue
-            try:
-                cached_path.parent.mkdir(parents=True, exist_ok=True)
-                fd, tmp_name = tempfile.mkstemp(
-                    dir=cached_path.parent, prefix=".tmp-dep-", suffix=".json"
-                )
-                try:
-                    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                        json.dump(
-                            _summary_to_json(parsed), handle, sort_keys=True, separators=(",", ":")
-                        )
-                    os.replace(tmp_name, cached_path)
-                except OSError:
-                    try:
-                        os.unlink(tmp_name)
-                    except OSError:
-                        pass
-            except OSError:
-                pass
+        if self._pending_cache_writes and self._summary_store is not None:
+            pending = self._pending_cache_writes
+            self._pending_cache_writes = {}
+            self._summary_store.write_batch(pending, CACHE_VERSION, _summary_to_json)
+        if (
+            self._snapshot_store is not None
+            and (self._scanned_regular or self._scanned_links)
+            and (not self._loaded_from_snapshot or self._snapshot_dirty)
+        ):
+            built = self._build_snapshot_payload()
+            if built is None:
+                return
+            tree_digest, manifest_obj, graph_obj = built
+            if self._snapshot_store.write_snapshot(
+                tree_digest, self.config_digest, manifest_obj, graph_obj
+            ):
+                self.tree_digest = tree_digest
+                self._snapshot_dirty = False
 
     def summary(self, filename: str) -> _FileSummary | None:
         if filename in self._summaries:
             return self._summaries[filename]
+        meta = self._file_meta_cache.get(filename)
+        if meta is not None and self.cache_dir is not None:
+            meta_sha = meta[0]
+            cached = self._preloaded_by_sha.get(meta_sha)
+            if cached is None and self._summary_store is not None:
+                cached = self._summary_store.get(meta_sha, CACHE_VERSION, _summary_from_json)
+                if cached is not None:
+                    self._preloaded_by_sha[meta_sha] = cached
+            if cached is not None:
+                self._summaries[filename] = cached
+                return cached
         chain = self._safe_symlink_chain(filename)
         if chain is None:
             return None
         read_name = chain[-1]
-        try:
-            content, _ = regular_bytes(
-                self.root, read_name, markers.MAX_SOURCE, oversize=markers.oversize_message()
+        verified = self._verified_regular.get(read_name)
+        cached_content = None
+        if verified is not None:
+            sha, source_bytes, cached_content = verified
+        else:
+            res = self._disk_reader.read_regular(
+                read_name, markers.MAX_SOURCE, oversize_msg=markers.oversize_message()
             )
-        except OSError:
-            return None
-        self._total_source += len(content)
-        if self._total_source > markers.MAX_TOTAL_SOURCE:
-            raise DeclarationError(
-                "Python source for static discovery exceeds the "
-                f"{markers.size_text(markers.MAX_TOTAL_SOURCE)} total budget"
+            if res is None:
+                return None
+            cached_content, sha = res
+            source_bytes = len(cached_content)
+            self._verified_regular[read_name] = (sha, source_bytes, None)
+        self._scanned_regular[read_name] = sha
+        if read_name not in self._counted_targets:
+            self._total_source += source_bytes
+            if self._total_source > markers.MAX_TOTAL_SOURCE:
+                raise DeclarationError(
+                    "Python source for static discovery exceeds the "
+                    f"{markers.size_text(markers.MAX_TOTAL_SOURCE)} total budget"
+                )
+        if self.cache_dir is not None:
+            cached = self._preloaded_by_sha.get(sha)
+            if cached is None and self._summary_store is not None:
+                cached = self._summary_store.get(sha, CACHE_VERSION, _summary_from_json)
+                if cached is not None:
+                    self._preloaded_by_sha[sha] = cached
+            if (
+                cached is not None
+                and cached.source_bytes <= markers.MAX_SOURCE
+                and cached.node_count <= markers.MAX_NODES
+                and cached.max_depth <= markers.MAX_DEPTH
+            ):
+                if read_name not in self._counted_targets:
+                    self._counted_targets.add(read_name)
+                    self._total_nodes += cached.node_count
+                    if self._total_nodes > markers.MAX_TOTAL_NODES:
+                        raise DeclarationError(
+                            "Python syntax for static discovery exceeds the total budget of "
+                            f"{markers.MAX_TOTAL_NODES:,} AST nodes"
+                        )
+                self.cache_hits += 1
+                self._summaries[filename] = cached
+                self._snapshot_dirty = True
+                return cached
+        if cached_content is None:
+            res = self._disk_reader.read_regular(
+                read_name, markers.MAX_SOURCE, oversize_msg=markers.oversize_message()
             )
-        sha = hashlib.sha256(content).hexdigest()
-        cached_path = self._cache_path(sha)
-        if cached_path is not None and cached_path.is_file():
-            try:
-                with open(cached_path, "rb") as handle:
-                    raw_bytes = handle.read(MAX_CACHE_BYTES + 1)
-                if len(raw_bytes) <= MAX_CACHE_BYTES:
-                    raw = json.loads(raw_bytes.decode("utf-8"))
-                    parsed = _summary_from_json(raw, sha)
-                    if parsed is not None:
-                        self.cache_hits += 1
-                        self._summaries[filename] = parsed
-                        return parsed
-            except (OSError, UnicodeError, ValueError, RecursionError, TypeError):
-                pass
-        parsed, node_count = extract_file_summary(content, sha)
-        self._total_nodes += node_count
-        if self._total_nodes > markers.MAX_TOTAL_NODES:
-            raise DeclarationError(
-                "Python syntax for static discovery exceeds the total budget of "
-                f"{markers.MAX_TOTAL_NODES:,} AST nodes"
+            if res is None:
+                return None
+            cached_content, re_sha = res
+            if re_sha != sha:
+                raise InfrastructureError("dependency graph source changed while reading snapshot")
+        pre_parsed = self._parsed_cache.get(sha)
+        if pre_parsed is not None:
+            tree, p_nodes, p_depth, p_rows = pre_parsed
+            parsed, node_count = extract_file_summary(
+                cached_content,
+                sha,
+                parsed_tree=tree,
+                node_count=p_nodes,
+                max_depth=p_depth,
+                marker_rows=p_rows,
             )
+        else:
+            parsed, node_count = extract_file_summary(cached_content, sha)
+        if read_name not in self._counted_targets:
+            self._counted_targets.add(read_name)
+            self._total_nodes += node_count
+            if self._total_nodes > markers.MAX_TOTAL_NODES:
+                raise DeclarationError(
+                    "Python syntax for static discovery exceeds the total budget of "
+                    f"{markers.MAX_TOTAL_NODES:,} AST nodes"
+                )
         self.cache_misses += 1
         self._summaries[filename] = parsed
+        self._snapshot_dirty = True
         if self.cache_dir is not None:
             self._pending_cache_writes[sha] = parsed
         return parsed
@@ -1418,7 +2366,10 @@ class DependencyGraph:
         # Sibling fallback for non-package test directories (matches pytest prepend mode).
         if found is None and imp_dir is not None and imp_dir != ".":
             init_file = f"{imp_dir}/__init__.py"
-            if not (self.root / init_file).is_file():
+            if (
+                self._safe_symlink_chain(init_file) is None
+                and not (self.root / init_file).is_file()
+            ):
                 for cand in (
                     f"{imp_dir}/{mod_name}/__init__.py",
                     f"{imp_dir}/{mod_name}.py",
@@ -1457,11 +2408,9 @@ class DependencyGraph:
         for parent in (self.root / filename).parents:
             if not parent.is_relative_to(self.root):
                 break
-            conftest = parent / "conftest.py"
-            if conftest.exists():
-                rel = conftest.relative_to(self.root).as_posix()
-                if self._safe_symlink_chain(rel) is not None:
-                    found.append(rel)
+            rel = (parent / "conftest.py").relative_to(self.root).as_posix()
+            if self._safe_symlink_chain(rel) is not None:
+                found.append(rel)
         found.reverse()
         result = tuple(found)
         self._conftest_dir_cache[parent_dir] = result
@@ -2052,9 +3001,23 @@ class DependencyGraph:
         record_paths: bool = False,
     ) -> tuple[tuple[str, ...], dict[str, list[str]]]:
         """Compute transitive closure for ``(test_file, start_defs)``."""
-        cache_key = (test_file, start_defs)
-        if not record_paths and not extra_edges and cache_key in self._closure_cache:
+        extra_key = tuple(sorted(extra_edges.items())) if extra_edges else ()
+        cache_key = (test_file, start_defs, extra_key)
+        if not record_paths and cache_key in self._closure_cache:
             return self._closure_cache[cache_key]
+        if not record_paths and cache_key in self._raw_closure_cache:
+            py_files, raw_items = self._raw_closure_cache[cache_key]
+            if not raw_items:
+                result = (py_files, {})
+            else:
+                files_set = set(py_files)
+                for raw_item in raw_items:
+                    files_set.update(self._expanded([raw_item], "dependency_graph edge"))
+                if len(files_set) > MAX_INPUT_PATHS:
+                    raise DeclarationError("effective declaration exceeds 100000 paths")
+                result = (tuple(sorted(files_set)), {})
+            self._closure_cache[cache_key] = result
+            return result
 
         fixture_map, autouse_nodes, support_files = self._fixture_index(test_file)
 
@@ -2130,21 +3093,26 @@ class DependencyGraph:
                     parent_of[nxt] = current
                     queue.append(nxt)
 
+        if len(files) > MAX_INPUT_PATHS:
+            raise DeclarationError("effective declaration exceeds 100000 paths")
+        pre_expand_files = tuple(sorted(files))
+        raw_items_ordered: list[str] = []
         if raw_extra_inputs:
             seen_raw: set[str] = set()
             for raw_item, source_node in raw_extra_inputs:
                 if raw_item in seen_raw:
                     continue
                 seen_raw.add(raw_item)
+                raw_items_ordered.append(raw_item)
                 for expanded_path in self._expanded([raw_item], "dependency_graph edge"):
                     if expanded_path not in files:
                         files.add(expanded_path)
                         file_origin[expanded_path] = source_node
 
-        if len(files) > MAX_INPUT_PATHS:
-            raise DeclarationError("effective declaration exceeds 100000 paths")
+            if len(files) > MAX_INPUT_PATHS:
+                raise DeclarationError("effective declaration exceeds 100000 paths")
 
-        sorted_files = tuple(sorted(files))
+        sorted_files = tuple(sorted(files)) if raw_extra_inputs else pre_expand_files
         provenance: dict[str, list[str]] = {}
         if record_paths:
             for rel in sorted_files:
@@ -2157,7 +3125,10 @@ class DependencyGraph:
                 provenance[rel] = chain_nodes
 
         result = (sorted_files, provenance)
-        if not record_paths and not extra_edges:
+        if not record_paths:
+            # Store unexpanded raw_items separately so non-Python globs re-expand on live disk.
+            self._raw_closure_cache[cache_key] = (pre_expand_files, tuple(raw_items_ordered))
+            self._snapshot_dirty = True
             self._closure_cache[cache_key] = result
         return result
 
@@ -2503,10 +3474,14 @@ class DependencyGraph:
         """Union of discovered scopes across all definitions in filename (for collection/pool)."""
         if not record_paths and filename in self._file_union_cache:
             return self._file_union_cache[filename], {}
-        summ = self.summary(filename)
-        all_defs = (
-            tuple(sorted(k for k in summ.defs if k != MODULE_NODE)) if summ is not None else ()
-        )
+        if filename in self._file_defs_cache:
+            all_defs = self._file_defs_cache[filename]
+        else:
+            summ = self.summary(filename)
+            all_defs = (
+                tuple(sorted(k for k in summ.defs if k != MODULE_NODE)) if summ is not None else ()
+            )
+            self._file_defs_cache[filename] = all_defs
         inputs: set[str] = {filename}
         absent: set[str] = set()
         dists: set[str] = set()
@@ -2620,6 +3595,9 @@ class DependencyGraph:
         )
         if not record_paths:
             self._file_union_cache[filename] = scope
+            if filename not in self._covered_files:
+                self._covered_files.add(filename)
+                self._snapshot_dirty = True
         return scope, provenance or {}
 
     def ordinary_routing_for_files(self, files: list[str]) -> dict:
