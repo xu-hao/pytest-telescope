@@ -13,11 +13,12 @@ execution](bubblewrap.md). The [result reference](result-schema.md) defines ever
 from pytest_telescope.controller import run, error_result
 from pytest_telescope.plan import make_plan
 
-run(root, *, force=False, no_cache=False, explain=False, cache_dir=None, timeout=60,
-    arguments=(), workers=None, suites=None, execution_mode=None, structural_files=None,
-    fixture_guard=None, condition_checks=(), collect_only=False, result_store=None,
-    rootfs=None, rootfs_python=None)
-make_plan(root, *, suites=None, structural_files=None)
+run(root, *, force=False, no_cache=False, explain=False, cache_dir=None,
+    dep_graph_cache_dir=None, timeout=60, arguments=(), workers=None, suites=None,
+    execution_mode=None, structural_files=None, fixture_guard=None, condition_checks=(),
+    collect_only=False, result_store=None, rootfs=None, rootfs_python=None)
+make_plan(root, *, suites=None, structural_files=None, cache_dir=None,
+    dep_graph_cache_dir=None)
 error_result(error, *, fixture_guard=None)
 ```
 
@@ -44,6 +45,10 @@ error_result(error, *, fixture_guard=None)
   collection cache records. The value must be a literal boolean.
 - `cache_dir` selects the cache directory; `None` uses `.pytest-telescope/cache` under
   `root`.
+- `dep_graph_cache_dir` selects the shared, lock-free dependency-graph cache directory;
+  `None` uses `[tool.pytest_telescope.dependency_graph] cache_dir` (resolved relative to
+  `root` when relative) if configured, or `<cache_dir>/dep_graph` otherwise. An in-project
+  path is automatically excluded from discovery and sandbox inputs, and cannot equal `root`.
 - `result_store` is the URL of a [remote result store](result-store.md), such as
   `"gs://bucket/prefix"`; `None` uses `[tool.pytest_telescope.execution] result_store`.
   When neither is set, the run sends no remote request and its result has no
@@ -66,11 +71,13 @@ error_result(error, *, fixture_guard=None)
 ## Command line
 
 ```sh
-python -m pytest_telescope plan
+python -m pytest_telescope plan [--dep-graph-cache-dir PATH]
+python -m pytest_telescope deps [--cache-dir PATH] [--dep-graph-cache-dir PATH]
+    [--no-cache] [--suite NAME]... [TARGET]...
 python -m pytest_telescope run [--workers N] [--execution-mode case|batch] [--suite NAME]...
     [--fixture-guard available-v1] [--force] [--no-cache] [--explain] [--collect-only]
-    [--cache-dir PATH] [--result-store URL] [--rootfs PATH] [--rootfs-python PATH]
-    [--timeout SECONDS] [-- PYTEST-ARGS]
+    [--cache-dir PATH] [--dep-graph-cache-dir PATH] [--result-store URL] [--rootfs PATH]
+    [--rootfs-python PATH] [--timeout SECONDS] [-- PYTEST-ARGS]
 pytest --telescope [PYTEST-ARGS]
 pytest --telescope-plan
 ```

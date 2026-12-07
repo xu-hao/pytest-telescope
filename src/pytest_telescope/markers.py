@@ -111,8 +111,8 @@ def label(rows, filename):
     return registry
 
 
-def scan(content):
-    """Parse bounded source once into origin-independent literal marker rows."""
+def parse_bounded(content):
+    """Parse Python source within static bounds, returning (tree, nodes, parents, max_depth)."""
     if len(content) > MAX_SOURCE:
         raise MarkerError(oversize_message())
     try:
@@ -121,6 +121,7 @@ def scan(content):
         raise MarkerError("cannot parse bounded Python source for literal declarations") from exc
     parents = {}
     nodes = []
+    max_depth = 0
     pending = [(tree, 0)]
     while pending:
         node, depth = pending.pop()
@@ -133,10 +134,17 @@ def scan(content):
             raise MarkerError(
                 f"Python syntax exceeds the static discovery depth limit of {MAX_DEPTH}"
             )
+        if depth > max_depth:
+            max_depth = depth
         nodes.append(node)
         for child in ast.iter_child_nodes(node):
             parents[child] = node
             pending.append((child, depth + 1))
+    return tree, nodes, parents, max_depth
+
+
+def scan_parsed(parents, nodes):
+    """Extract literal telescope marker rows from a bounded AST node list."""
 
     def owner(node):
         names = []
@@ -241,4 +249,64 @@ def scan(content):
                 " literal telescope marker calls"
             )
     registry.sort(key=lambda row: row["position"])
-    return tuple(registry), len(nodes)
+    return tuple(registry)
+
+
+def scan(content):
+    """Parse bounded source once into origin-independent literal marker rows."""
+    _, nodes, parents, _ = parse_bounded(content)
+    return scan_parsed(parents, nodes), len(nodes)
+
+
+def valid_rows(items):
+    """Validate deserialized marker rows strictly; return tuple or None if malformed."""
+    if type(items) is not list or len(items) > MAX_MARKERS:
+        return None
+    validated = []
+    for row in items:
+        if type(row) is not dict or set(row) != {
+            "position",
+            "kwargs",
+            "kind",
+            "owner",
+            "parameter",
+        }:
+            return None
+        pos = row["position"]
+        if type(pos) is not list or len(pos) != 4 or any(type(x) is not int or x < 0 for x in pos):
+            return None
+        if row["kind"] not in ("decorator", "scope", "parameter"):
+            return None
+        owner = row["owner"]
+        if type(owner) is not list or any(type(name) is not str for name in owner):
+            return None
+        try:
+            kwargs = validate_kwargs(row["kwargs"])
+        except MarkerError:
+            return None
+        param = row["parameter"]
+        if row["kind"] == "parameter":
+            if type(param) is not dict or set(param) != {"position", "index", "count"}:
+                return None
+            ppos = param["position"]
+            if (
+                type(ppos) is not list
+                or len(ppos) != 4
+                or any(type(x) is not int or x < 0 for x in ppos)
+            ):
+                return None
+            idx, cnt = param["index"], param["count"]
+            if type(idx) is not int or type(cnt) is not int or cnt <= 0 or not 0 <= idx < cnt:
+                return None
+        elif param is not None:
+            return None
+        validated.append(
+            {
+                "position": pos,
+                "kwargs": kwargs,
+                "kind": row["kind"],
+                "owner": owner,
+                "parameter": param,
+            }
+        )
+    return tuple(validated)

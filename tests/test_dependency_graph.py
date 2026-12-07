@@ -620,24 +620,29 @@ def test_add():
     assert not (cache / "dep_graph").exists()
     m1.dep_graph.flush_cache()
 
-    # Second load hits disk cache for all files.
+    # Second load hits the tree snapshot and cached summaries for all files.
     m2 = model.load(tmp_path, cache_dir=cache)
+    assert m2.dep_graph.snapshot_hit is True
     assert m2.dep_graph.cache_hits >= 3
     assert m2.dep_graph.cache_misses == 0
 
-    # Editing one file causes only that file to miss; unchanged files still hit.
+    # Editing one file causes only that file to miss; unchanged files still hit SQLite summaries.
     _write(tmp_path, "pkg/util.py", "def add(a, b):\n    return a + b + 0\n")
     m3 = model.load(tmp_path, cache_dir=cache)
+    assert m3.dep_graph.snapshot_hit is False
     assert m3.dep_graph.cache_misses == 1
     assert m3.dep_graph.cache_hits >= 2
     m3.dep_graph.flush_cache()
 
-    # Corrupting cached summaries gracefully falls back to re-parsing.
-    cache_files = list((cache / "dep_graph").rglob("*.json"))
-    assert cache_files
-    for cf in cache_files:
-        cf.write_text("{corrupt-json", encoding="utf-8")
+    # Corrupting cached SQLite summaries, heads, and snapshots gracefully falls back to re-parsing.
+    dg_dir = cache / "dep_graph"
+    assert (dg_dir / "summaries.sqlite3").is_file()
+    assert list((dg_dir / "snapshots").rglob("*.snap"))
+    for cf in dg_dir.rglob("*"):
+        if cf.is_file():
+            cf.write_bytes(b"{corrupt-binary-and-json")
     m4 = model.load(tmp_path, cache_dir=cache)
+    assert m4.dep_graph.snapshot_hit is False
     assert m4.dep_graph.cache_misses >= 3
 
     # use_dep_cache=False bypasses disk cache completely.

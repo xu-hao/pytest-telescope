@@ -7,9 +7,15 @@ from .sandbox import BACKEND, POLICY
 PlanError = DeclarationError
 
 
-def make_plan(root, *, suites=None, structural_files=None, cache_dir=None):
+def make_plan(
+    root, *, suites=None, structural_files=None, cache_dir=None, dep_graph_cache_dir=None
+):
     manifest = load(
-        root, cache_dir=cache_dir, suite_names=suites, structural_files=structural_files
+        root,
+        cache_dir=cache_dir,
+        dep_graph_cache_dir=dep_graph_cache_dir,
+        suite_names=suites,
+        structural_files=structural_files,
     )
     mode = execution_mode(manifest.execution)
     result = {
