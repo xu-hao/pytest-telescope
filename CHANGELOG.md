@@ -13,10 +13,10 @@
   summary files with a concurrency-safe WAL-mode SQLite AST summary store
   (`summaries.sqlite3`) plus atomic whole-repository/config-digest graph snapshots
   (`snapshots/` and `heads/`) and shared `StaticDiscovery` AST/marker metadata. Concurrent
-  readers and writers across suites, shards, and worktrees reuse identical tree states in
-  under a second without re-parsing ASTs or recomputing Tarjan SCC closures, while
-  preserving sound invalidation on file edits, additions, deletions, symlink changes,
-  absent probes, and configuration updates as well as corruption recovery.
+  readers and writers across suites, shards, and worktrees reuse identical tree states
+  while avoiding AST re-parsing and Tarjan SCC recomputation, while preserving sound
+  invalidation on file edits, additions, deletions, symlink changes, absent probes, and
+  configuration updates as well as corruption recovery.
 
 ## 0.3.1
 

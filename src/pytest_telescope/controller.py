@@ -1223,6 +1223,9 @@ def run(
         except DeclarationError as error:
             retain_refusal(error)
             raise
+        finally:
+            if manifest.dep_graph is not None:
+                manifest.dep_graph.close_readers()
 
     try:
         box = (
@@ -1256,6 +1259,23 @@ def run(
     }
     state.mkdir(parents=True, exist_ok=True, mode=0o700)
     cancellation = threading.Event()
+
+    def _dep_graph_run_succeeded():
+        if progress["parked"]:
+            return False
+        cur_counts = _counts(results, collect_only=collect_only)
+        if cur_counts["failed"] or cur_counts["infrastructure_error"]:
+            return False
+        if collection["outcome"] in {"failed", "infrastructure_error"}:
+            return False
+        if any(
+            group["outcome"] in {"failed", "infrastructure_error"}
+            or group["stop_reason"] in {"pytest-stop", "collection", "infrastructure", "cancelled"}
+            for group in groups
+        ):
+            return False
+        return bool(len(results) if collect_only else sum(row["collected"] for row in results))
+
     blocked = None
     published = set()
     collected_clean = False
@@ -2032,7 +2052,7 @@ def run(
             if blocked is None:
                 published = set(pending.publish())
                 progress["published"] = True
-                if manifest.dep_graph is not None:
+                if manifest.dep_graph is not None and _dep_graph_run_succeeded():
                     manifest.dep_graph.flush_cache()
             else:
                 # A completed success is not reusable until every owned copy is removed.
@@ -2051,8 +2071,10 @@ def run(
             if row["outcome"] == "infrastructure_error":
                 row["reason"] = collection["reason"]
     finally:
-        if collected_clean and manifest.dep_graph is not None:
+        if collected_clean and manifest.dep_graph is not None and _dep_graph_run_succeeded():
             manifest.dep_graph.flush_cache()
+        if manifest.dep_graph is not None:
+            manifest.dep_graph.close_readers()
     fresh = [(path, *uploads[path]) for path in uploads if path in published]
     if remote is not None and fresh:
         # Write-behind: only records this invocation published locally, after the cache
@@ -2239,19 +2261,22 @@ def main(argv=None):
                 raise DeclarationError(
                     "dependency_graph is not enabled in [tool.pytest_telescope.dependency_graph]"
                 )
-            selected_targets = options.targets or manifest.inventory
-            explained = [manifest.dep_graph.explain(target) for target in selected_targets]
-            if not options.no_cache:
-                manifest.dep_graph.flush_cache()
-            result = {
-                "mode": "deps",
-                "python_roots": list(manifest.dep_graph.config.python_roots),
-                "cache_hits": manifest.dep_graph.cache_hits,
-                "cache_misses": manifest.dep_graph.cache_misses,
-                "snapshot_hit": manifest.dep_graph.snapshot_hit,
-                "tree_digest": manifest.dep_graph.tree_digest,
-                "targets": explained,
-            }
+            try:
+                selected_targets = options.targets or manifest.inventory
+                explained = [manifest.dep_graph.explain(target) for target in selected_targets]
+                if not options.no_cache:
+                    manifest.dep_graph.flush_cache()
+                result = {
+                    "mode": "deps",
+                    "python_roots": list(manifest.dep_graph.config.python_roots),
+                    "cache_hits": manifest.dep_graph.cache_hits,
+                    "cache_misses": manifest.dep_graph.cache_misses,
+                    "snapshot_hit": manifest.dep_graph.snapshot_hit,
+                    "tree_digest": manifest.dep_graph.tree_digest,
+                    "targets": explained,
+                }
+            finally:
+                manifest.dep_graph.close_readers()
         else:
             arguments = (
                 options.arguments[1:] if options.arguments[:1] == ["--"] else options.arguments

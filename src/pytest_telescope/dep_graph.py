@@ -32,6 +32,7 @@ from .dep_graph_store import (
 from .model import (
     MAX_INPUT_PATHS,
     DeclarationError,
+    InfrastructureError,
     canonical_path,
     environment_names,
     excluded_namespace,
@@ -1396,6 +1397,7 @@ class DependencyGraph:
         self._verified_regular: dict[str, tuple[str, int, bytes | None]] = {}
         self._preloaded_by_sha: dict[str, _FileSummary] = {}
         self._file_meta_cache: dict[str, list] = {}
+        self._ordinary_meta: dict[str, list] = {}
         self._parsed_cache: dict[str, tuple[object, int, int, tuple[dict, ...]]] = {}
         self._disk_reader = VerifiedDiskReader(self.root, self.excluded, self._excluded_memo)
         self._summary_store = SummaryStore(self.cache_dir) if self.cache_dir is not None else None
@@ -1755,7 +1757,13 @@ class DependencyGraph:
                 return False
             f_sl = _valid_str_list(entry[0])
             r_sl = _valid_str_list(entry[1])
-            if f_sl is None or r_sl is None:
+            if (
+                f_sl is None
+                or r_sl is None
+                or any(not canonical_path(p) for p in f_sl)
+                or any(f_sl[i] >= f_sl[i + 1] for i in range(len(f_sl) - 1))
+                or any(not s for s in r_sl)
+            ):
                 return False
             pool_static.append(_StaticClosure(frozenset(f_sl), frozenset(r_sl)))
             pool_raw.append((f_sl, r_sl))
@@ -1805,15 +1813,18 @@ class DependencyGraph:
                 ee_items.append(((pair[0][0], pair[0][1]), tsl))
             raw_closure_cache[(tf, sdefs, tuple(ee_items))] = pool_raw[cid]
 
-        # Enforce runtime source/node bounds on restored files.
+        # Enforce verified byte sizes and runtime source/node bounds on restored files.
         total_source = 0
         total_nodes = 0
         counted_targets: set[str] = set()
         for fname, entry in file_meta.items():
             target = symlink_cache[fname][-1]
+            reg_info = disk_reg_checked.get(target)
+            sb, nc, md = entry[1], entry[2], entry[3]
+            if reg_info is not None and reg_info[1] != sb:
+                return False
             if target not in counted_targets:
                 counted_targets.add(target)
-                sb, nc, md = entry[1], entry[2], entry[3]
                 total_source += sb
                 total_nodes += nc
                 if (
@@ -1823,9 +1834,7 @@ class DependencyGraph:
                     or total_source > markers.MAX_TOTAL_SOURCE
                     or total_nodes > markers.MAX_TOTAL_NODES
                 ):
-                    raise DeclarationError(
-                        "Python source or syntax for static discovery exceeds budget limits"
-                    )
+                    return False
 
         # Commit validated state atomically.
         self._scanned_regular = scanned_regular
@@ -1971,6 +1980,37 @@ class DependencyGraph:
     ) -> None:
         self._parsed_cache[sha] = (tree, node_count, max_depth, rows)
 
+    def record_discovered_file(
+        self,
+        filename: str,
+        sha: str,
+        byte_size: int,
+        node_count: int,
+        max_depth: int,
+        rows: tuple[dict, ...],
+    ) -> None:
+        """Record verified inventory scan bytes and markers so ordinary files can hit snapshots."""
+        if filename not in self._verified_regular:
+            self._verified_regular[filename] = (sha, byte_size, None)
+        if filename not in self._symlink_cache:
+            self._symlink_cache[filename] = (filename,)
+        if filename not in self._scanned_regular:
+            self._scanned_regular[filename] = sha
+        if filename not in self._ordinary_meta:
+            self._ordinary_meta[filename] = [sha, byte_size, node_count, max_depth, list(rows)]
+
+    def mark_ordinary_covered(self, filenames: list[str] | tuple[str, ...]) -> None:
+        """Record verified ordinary test files as covered by the graph snapshot."""
+        for filename in filenames:
+            if filename not in self._symlink_cache:
+                self._symlink_cache[filename] = (filename,)
+            meta = self._ordinary_meta.get(filename) or self._file_meta_cache.get(filename)
+            if meta is not None and filename not in self._scanned_regular:
+                self._scanned_regular[filename] = meta[0]
+            if filename not in self._covered_files:
+                self._covered_files.add(filename)
+                self._snapshot_dirty = True
+
     def attach_marker_rows(self, filename: str, sha: str, rows: tuple[dict, ...]) -> None:
         summ = self._summaries.get(filename)
         if summ is not None and summ.sha256 == sha and summ.marker_rows is None:
@@ -1998,7 +2038,27 @@ class DependencyGraph:
         self._file_to_module[filename] = info
         return info
 
-    def _build_snapshot_payload(self) -> tuple[str, dict, dict]:
+    def _build_snapshot_payload(self) -> tuple[str, dict, dict] | None:
+        # Ensure every regular target recorded in _symlink_cache has its SHA verified in _scanned_regular
+        # so probed-but-unsummarized files (e.g. package __init__.py or discover=False edge targets)
+        # restore cleanly without failing snapshot verification.
+        for chain in self._symlink_cache.values():
+            if chain is None:
+                continue
+            target = chain[-1]
+            if target not in self._scanned_regular:
+                verified = self._verified_regular.get(target)
+                if verified is not None:
+                    self._scanned_regular[target] = verified[0]
+                else:
+                    res = self._disk_reader.read_regular(
+                        target, markers.MAX_SOURCE, oversize_msg=markers.oversize_message()
+                    )
+                    if res is None:
+                        return None
+                    raw_bytes, sha = res
+                    self._verified_regular[target] = (sha, len(raw_bytes), None)
+                    self._scanned_regular[target] = sha
         scanned_files = sorted(
             [
                 *[
@@ -2036,7 +2096,8 @@ class DependencyGraph:
                 closure_pool.append([list(f_tuple), list(r_tuple)])
             return idx
 
-        file_meta: dict[str, list] = dict(self._file_meta_cache)
+        file_meta: dict[str, list] = dict(self._ordinary_meta)
+        file_meta.update(self._file_meta_cache)
         for fname, summ in self._summaries.items():
             file_meta[fname] = [
                 summ.sha256,
@@ -2119,7 +2180,10 @@ class DependencyGraph:
             and (self._scanned_regular or self._scanned_links)
             and (not self._loaded_from_snapshot or self._snapshot_dirty)
         ):
-            tree_digest, manifest_obj, graph_obj = self._build_snapshot_payload()
+            built = self._build_snapshot_payload()
+            if built is None:
+                return
+            tree_digest, manifest_obj, graph_obj = built
             if self._snapshot_store.write_snapshot(
                 tree_digest, self.config_digest, manifest_obj, graph_obj
             ):
@@ -2195,7 +2259,9 @@ class DependencyGraph:
             )
             if res is None:
                 return None
-            cached_content, sha = res
+            cached_content, re_sha = res
+            if re_sha != sha:
+                raise InfrastructureError("dependency graph source changed while reading snapshot")
         pre_parsed = self._parsed_cache.get(sha)
         if pre_parsed is not None:
             tree, p_nodes, p_depth, p_rows = pre_parsed

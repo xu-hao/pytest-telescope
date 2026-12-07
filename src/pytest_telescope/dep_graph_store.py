@@ -43,6 +43,33 @@ MAX_SNAPSHOTS = 64
 MAX_SNAPSHOT_BYTES = 128 * 1024 * 1024
 MAX_MANIFEST_BYTES = 16 * 1024 * 1024
 MAX_GRAPH_BYTES = 256 * 1024 * 1024
+
+_SQLITE_BUSY = getattr(sqlite3, "SQLITE_BUSY", 5)
+_SQLITE_LOCKED = getattr(sqlite3, "SQLITE_LOCKED", 6)
+_SQLITE_READONLY = getattr(sqlite3, "SQLITE_READONLY", 8)
+_SQLITE_PERM = getattr(sqlite3, "SQLITE_PERM", 3)
+_SQLITE_CORRUPT = getattr(sqlite3, "SQLITE_CORRUPT", 11)
+_SQLITE_NOTADB = getattr(sqlite3, "SQLITE_NOTADB", 26)
+
+
+class _UntrustedCachePathError(Exception):
+    """Raised when a cache database or sidecar path fails confinement/ownership checks."""
+
+
+def _is_corrupt_sqlite_error(exc: sqlite3.DatabaseError) -> bool:
+    base_code = getattr(exc, "sqlite_errorcode", 0) & 0xFF
+    if base_code in (_SQLITE_CORRUPT, _SQLITE_NOTADB):
+        return True
+    if base_code in (_SQLITE_BUSY, _SQLITE_LOCKED, _SQLITE_READONLY, _SQLITE_PERM):
+        return False
+    msg = str(exc).lower()
+    if any(token in msg for token in ("locked", "busy", "readonly", "permission")):
+        return False
+    if any(token in msg for token in ("not a database", "malformed", "corrupt")):
+        return True
+    return not isinstance(exc, sqlite3.OperationalError)
+
+
 MAX_HEADS_FILE_BYTES = 64 * 1024
 MAX_CACHED_DIR_FDS = 256
 BUSY_TIMEOUT_MS = 5000
@@ -146,34 +173,37 @@ def _decompress_bounded(data: bytes, limit: int) -> bytes | None:
 
 
 @contextlib.contextmanager
-def _short_lock(lock_path: Path):
+def _short_lock(lock_path: Path, timeout_seconds: float = 5.0):
     if fcntl is None:
-        yield
+        yield True
         return
     try:
         fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     except OSError:
-        yield
+        yield False
         return
+    locked = False
     try:
         st = os.fstat(fd)
         if not stat_mod.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+            yield False
             return
-        deadline = time.monotonic() + 5.0
+        deadline = time.monotonic() + timeout_seconds
         while True:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
                 break
             except BlockingIOError:
                 if time.monotonic() > deadline:
+                    yield False
                     return
                 time.sleep(0.01)
-        try:
-            yield
-        finally:
+        yield True
+    finally:
+        if locked:
             with contextlib.suppress(OSError):
                 fcntl.flock(fd, fcntl.LOCK_UN)
-    finally:
         with contextlib.suppress(OSError):
             os.close(fd)
 
@@ -293,7 +323,7 @@ class VerifiedDiskReader:
             return False
 
     def close(self) -> None:
-        for fd in self._dir_fds.values():
+        for fd in list(self._dir_fds.values()):
             if fd is not None:
                 with contextlib.suppress(OSError):
                     os.close(fd)
@@ -304,6 +334,10 @@ class VerifiedDiskReader:
                 os.close(self._root_fd)
             self._root_fd = None
 
+    def __del__(self) -> None:
+        with contextlib.suppress(Exception):
+            self.close()
+
 
 class SummaryStore:
     """SQLite WAL-mode content-addressed AST summary store."""
@@ -313,10 +347,17 @@ class SummaryStore:
         self.db_path = cache_dir / DB_FILENAME
         self._reader_conn: sqlite3.Connection | None = None
 
-    def _db_files_safe(self) -> bool:
+    def __del__(self) -> None:
+        with contextlib.suppress(Exception):
+            self.close_reader()
+
+    def _db_files_safe(self, *, allow_missing: bool = False) -> bool:
         if not _safe_owned_dir(self.cache_dir):
             return False
-        if not _safe_owned_file(self.db_path):
+        if self.db_path.exists() or self.db_path.is_symlink():
+            if not _safe_owned_file(self.db_path):
+                return False
+        elif not allow_missing:
             return False
         for suffix in ("-wal", "-shm"):
             sidecar = Path(str(self.db_path) + suffix)
@@ -335,12 +376,17 @@ class SummaryStore:
         if not os.access(self.cache_dir, os.W_OK):
             uris.append(f"file:{quoted}?mode=ro&immutable=1")
         for uri in uris:
+            conn = None
             try:
                 conn = sqlite3.connect(uri, uri=True, timeout=BUSY_TIMEOUT_MS / 1000.0)
                 conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
+                conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
                 self._reader_conn = conn
                 return conn
             except sqlite3.Error:
+                if conn is not None:
+                    with contextlib.suppress(sqlite3.Error):
+                        conn.close()
                 continue
         return None
 
@@ -422,9 +468,8 @@ class SummaryStore:
         conn.execute("PRAGMA temp_store = MEMORY")
 
     def _write_rows_once(self, rows: list[tuple[str, str, bytes, str, int]]) -> None:
-        if self.db_path.exists() or self.db_path.is_symlink():
-            if not self._db_files_safe():
-                raise sqlite3.DatabaseError("untrusted summary database path")
+        if not self._db_files_safe(allow_missing=True):
+            raise _UntrustedCachePathError("untrusted summary database path")
         conn = sqlite3.connect(
             str(self.db_path), timeout=BUSY_TIMEOUT_MS / 1000.0, isolation_level=None
         )
@@ -473,8 +518,35 @@ class SummaryStore:
             with contextlib.suppress(sqlite3.Error):
                 conn.close()
 
+    def _db_readable_ok(self) -> bool:
+        if not self._db_files_safe():
+            return False
+        quoted = quote(str(self.db_path))
+        conn = None
+        try:
+            conn = sqlite3.connect(
+                f"file:{quoted}?mode=ro",
+                uri=True,
+                timeout=BUSY_TIMEOUT_MS / 1000.0,
+            )
+            conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
+            row = conn.execute("PRAGMA quick_check(1)").fetchone()
+            return row is not None and row[0] == "ok"
+        except sqlite3.Error:
+            return False
+        finally:
+            if conn is not None:
+                with contextlib.suppress(sqlite3.Error):
+                    conn.close()
+
     def _repair_corrupt_db(self) -> None:
-        with _short_lock(self.cache_dir / REPAIR_LOCK_FILENAME):
+        with _short_lock(self.cache_dir / REPAIR_LOCK_FILENAME) as acquired:
+            if not acquired:
+                return
+            if not self._db_files_safe(allow_missing=True):
+                return
+            if self.db_path.exists() and self._db_readable_ok():
+                return
             for path in (
                 self.db_path,
                 Path(str(self.db_path) + "-wal"),
@@ -503,13 +575,20 @@ class SummaryStore:
         if not rows:
             return
         self.close_reader()
-        for attempt in range(2):
+        repaired = False
+        for attempt in range(3):
             try:
                 self._write_rows_once(rows)
                 return
-            except sqlite3.DatabaseError:
-                if attempt == 0:
+            except _UntrustedCachePathError:
+                return
+            except sqlite3.DatabaseError as exc:
+                if _is_corrupt_sqlite_error(exc) and not repaired:
+                    repaired = True
                     self._repair_corrupt_db()
+                    continue
+                if not _is_corrupt_sqlite_error(exc) and attempt < 2:
+                    time.sleep(0.02 * (attempt + 1))
                     continue
                 return
             except (sqlite3.Error, OSError):
@@ -606,7 +685,9 @@ class SnapshotStore:
         if not _ensure_private_dir(self.heads_dir):
             return
         lock_path = self.heads_dir / f".{config_digest[:16]}.lock"
-        with _short_lock(lock_path):
+        with _short_lock(lock_path) as acquired:
+            if not acquired:
+                return
             existing = self.read_heads(config_digest)
             updated = [tree_digest, *(h for h in existing if h != tree_digest)][:MAX_HEADS]
             payload = json.dumps(
@@ -796,10 +877,20 @@ class SnapshotStore:
                                     entries.append((st.st_mtime_ns, Path(entry.path)))
         except OSError:
             return
-        if len(entries) <= MAX_SNAPSHOTS:
-            return
-        entries.sort(key=lambda item: item[0])
-        for _, path in entries[: len(entries) - MAX_SNAPSHOTS]:
-            if _safe_owned_file(path):
-                with contextlib.suppress(OSError):
-                    path.unlink()
+        if len(entries) > MAX_SNAPSHOTS:
+            entries.sort(key=lambda item: item[0])
+            for _, path in entries[: len(entries) - MAX_SNAPSHOTS]:
+                if _safe_owned_file(path):
+                    with contextlib.suppress(OSError):
+                        path.unlink()
+        if _safe_owned_dir(self.heads_dir):
+            try:
+                with os.scandir(self.heads_dir) as files:
+                    for entry in files:
+                        if entry.name.startswith(".tmp-"):
+                            with contextlib.suppress(OSError):
+                                st = entry.stat(follow_symlinks=False)
+                                if now - st.st_mtime > STALE_TMP_SECONDS:
+                                    os.unlink(entry.path)
+            except OSError:
+                return

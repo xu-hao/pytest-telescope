@@ -329,6 +329,7 @@ class StaticDiscovery:
                     and 0 <= depth <= markers.MAX_DEPTH
                     and len(rows) <= markers.MAX_MARKERS
                 ):
+                    self.dep_graph.record_discovered_file(name, sha, byte_size, nodes, depth, rows)
                     self._charge_budgets(byte_size, nodes)
                     found = self.files[name] = markers.Scan(name, sha, rows)
                     return found
@@ -346,6 +347,7 @@ class StaticDiscovery:
         if self.dep_graph is not None:
             self.dep_graph.record_parsed_ast(sha, tree, nodes, max_depth, rows)
             self.dep_graph.attach_marker_rows(name, sha, rows)
+            self.dep_graph.record_discovered_file(name, sha, byte_size, nodes, max_depth, rows)
         self._charge_budgets(byte_size, nodes)
         found = self.files[name] = markers.Scan(name, sha, rows)
         return found
@@ -1081,6 +1083,9 @@ def load(
                 with_scope = [
                     name for name in suite.inventory if policies[name] in ("scoped", "mixed")
                 ]
+                graph.mark_ordinary_covered(
+                    [name for name in suite.inventory if policies[name] not in ("scoped", "mixed")]
+                )
             else:
                 wholly = [
                     name for name in suite.inventory if module_scoped(rows_by_file.get(name, []))

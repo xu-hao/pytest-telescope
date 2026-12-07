@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 
 from pytest_telescope import controller, dep_graph, markers, model, plan
-from pytest_telescope.dep_graph_store import SNAPSHOT_MAGIC
+from pytest_telescope.dep_graph_store import SNAPSHOT_MAGIC, SummaryStore, _short_lock
 from pytest_telescope.model import DeclarationError
 
 
@@ -648,7 +648,8 @@ enabled = true
         finally:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
-    # Read-only dep_graph_cache_dir (chmod 0555) still serves lock-free snapshot readers.
+    # Read-only dep_graph_cache_dir (chmod 0555) still serves lock-free snapshot readers AND
+    # falls back to immutable=1 SQLite reads on a snapshot miss when a file changes on disk.
     for p in dg.rglob("*"):
         if p.is_dir():
             p.chmod(0o555)
@@ -662,6 +663,15 @@ enabled = true
         # Flush on a read-only cache dir never crashes.
         m_ro.dep_graph._snapshot_dirty = True
         m_ro.dep_graph.flush_cache()
+
+        # Snapshot miss in 0555 dir still hits SQLite summaries for unchanged files via immutable=1!
+        _write(proj, "pkg/m_0.py", "def f_0():\n    return 100\n")
+        m_ro_edit = model.load(proj, dep_graph_cache_dir=dg)
+        assert m_ro_edit.dep_graph is not None
+        assert m_ro_edit.dep_graph.snapshot_hit is False
+        assert m_ro_edit.dep_graph.cache_misses == 1
+        assert m_ro_edit.dep_graph.cache_hits >= 10
+        _write(proj, "pkg/m_0.py", "def f_0():\n    return 0\n")
     finally:
         dg.chmod(0o700)
         for p in dg.rglob("*"):
@@ -747,17 +757,362 @@ def test_r():
         count2 = conn.execute("SELECT COUNT(*) FROM summaries").fetchone()[0]
     assert count2 >= 2
 
-    # 4. Untrusted symlink inside dep_graph_cache_dir (pointing outside) is never followed/written.
+    # 4. Untrusted symlink inside dep_graph_cache_dir (pointing outside) is never followed/written,
+    # including pre-planted -wal/-shm sidecar symlinks when summaries.sqlite3 does not yet exist.
     outside_secret = tmp_path / "outside_target.txt"
     outside_secret.write_text("KEEP", encoding="utf-8")
     for p in dg.rglob("*"):
-        if p.is_file():
+        if p.is_file() or p.is_symlink():
             p.unlink()
     db_path.symlink_to(outside_secret)
     m_sym = model.load(proj, dep_graph_cache_dir=dg)
     assert m_sym.dep_graph is not None
     m_sym.dep_graph.flush_cache()
     assert outside_secret.read_text(encoding="utf-8") == "KEEP"
+
+    db_path.unlink()
+    wal_path = Path(str(db_path) + "-wal")
+    wal_path.symlink_to(outside_secret)
+    m_wal_sym = model.load(proj, dep_graph_cache_dir=dg)
+    assert m_wal_sym.dep_graph is not None
+    m_wal_sym.dep_graph.flush_cache()
+    assert not db_path.exists()
+    assert outside_secret.read_text(encoding="utf-8") == "KEEP"
+    wal_path.unlink()
+
+
+def test_short_lock_and_transient_sqlite_busy_do_not_destroy_live_db(tmp_path: Path, monkeypatch):
+    """_short_lock yields False cleanly on contention/symlinks; transient busy never unlinks DB."""
+    import fcntl
+
+    lock_file = tmp_path / "test.lock"
+    with open(lock_file, "w", encoding="utf-8") as held:
+        fcntl.flock(held.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            with _short_lock(lock_file, timeout_seconds=0.05) as acquired:
+                assert acquired is False
+        finally:
+            fcntl.flock(held.fileno(), fcntl.LOCK_UN)
+
+    sym_target = tmp_path / "real_target.txt"
+    sym_target.write_text("UNMODIFIED", encoding="utf-8")
+    sym_lock = tmp_path / "sym.lock"
+    sym_lock.symlink_to(sym_target)
+    with _short_lock(sym_lock, timeout_seconds=0.05) as acquired:
+        assert acquired is False
+    assert sym_target.read_text(encoding="utf-8") == "UNMODIFIED"
+
+    # Transient OperationalError (database is locked) must never trigger _repair_corrupt_db().
+    dg = tmp_path / "dg_busy"
+    dg.mkdir()
+    store = SummaryStore(dg)
+    sentinel_sha = "a" * 64
+    from pytest_telescope.dep_graph import CACHE_VERSION, extract_file_summary
+
+    dummy_summary, _ = extract_file_summary(b"x = 1\n", sentinel_sha)
+    store.write_batch({sentinel_sha: dummy_summary}, CACHE_VERSION, lambda s: {"sha256": s.sha256})
+    assert store.db_path.is_file()
+    orig_inode = store.db_path.stat().st_ino
+
+    repair_calls = []
+    monkeypatch.setattr(store, "_repair_corrupt_db", lambda: repair_calls.append(1))
+    monkeypatch.setattr(
+        store,
+        "_write_rows_once",
+        lambda rows: (_ for _ in ()).throw(sqlite3.OperationalError("database is locked")),
+    )
+    store.write_batch({"b" * 64: dummy_summary}, CACHE_VERSION, lambda s: {"sha256": s.sha256})
+    assert not repair_calls
+    assert store.db_path.is_file()
+    assert store.db_path.stat().st_ino == orig_inode
+
+
+def test_mixed_ordinary_and_probed_unsummarized_snapshots(tmp_path: Path):
+    """Mixed ordinary+scoped suites and probed-but-unsummarized edge/init targets hit snapshots."""
+    proj = tmp_path / "proj"
+    _write(
+        proj,
+        "pyproject.toml",
+        """\
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+
+[tool.pytest_telescope.dependency_graph]
+enabled = true
+
+[tool.pytest_telescope.dependency_graph.overrides."tests/test_discovered_false.py"]
+discover = false
+edges = ["pkg/edge_target.py::target_fn"]
+""",
+    )
+    _write(proj, "pkg/__init__.py", "")
+    _write(proj, "pkg/sub/__init__.py", "")
+    _write(proj, "pkg/sub/helper.py", "VAL = 11\n")
+    _write(proj, "pkg/edge_target.py", "def target_fn():\n    return 22\n")
+    _write(proj, "pkg/deleted_later.py", "DEL = 33\n")
+    _write(
+        proj,
+        "tests/test_scoped.py",
+        """\
+from pkg.sub.helper import VAL
+from pkg.deleted_later import DEL
+
+def test_scoped():
+    assert VAL + DEL == 44
+""",
+    )
+    _write(
+        proj,
+        "tests/test_discovered_false.py",
+        """\
+def test_df():
+    from pkg.edge_target import target_fn
+    assert target_fn() == 22
+""",
+    )
+    _write(
+        proj,
+        "tests/test_ordinary.py",
+        """\
+import pytest
+from pkg.sub.helper import VAL
+
+pytestmark = pytest.mark.telescope(telescoped=False)
+
+def test_ord():
+    assert VAL == 11
+""",
+    )
+
+    dg = tmp_path / "dg"
+    m1 = model.load(proj, dep_graph_cache_dir=dg)
+    assert m1.dep_graph is not None
+    assert m1.ordinary_files["default"] == ["tests/test_ordinary.py"]
+    assert "pkg/sub/__init__.py" in m1.pool.inputs
+    assert "pkg/edge_target.py" in m1.pool.inputs
+    m1.dep_graph.flush_cache()
+
+    # Repeat load hits snapshot despite ordinary test file, sub/__init__.py, and discover=False edge!
+    m2 = model.load(proj, dep_graph_cache_dir=dg)
+    assert m2.dep_graph is not None
+    assert m2.dep_graph.snapshot_hit is True
+    assert m2.dep_graph.cache_misses == 0
+
+    # Opting ordinary test back into scoping invalidates snapshot and resolves its dependencies.
+    _write(
+        proj,
+        "tests/test_ordinary.py",
+        """\
+from pkg.sub.helper import VAL
+
+def test_ord():
+    assert VAL == 11
+""",
+    )
+    m3 = model.load(proj, dep_graph_cache_dir=dg)
+    assert m3.dep_graph is not None
+    assert m3.dep_graph.snapshot_hit is False
+    assert "tests/test_ordinary.py" in m3.scoped_files["default"]
+    assert (
+        "pkg/sub/helper.py" in m3.dep_graph.resolve_file_union("tests/test_ordinary.py")[0].inputs
+    )
+    m3.dep_graph.flush_cache()
+
+    # Deleting a scanned Python file to a brand-new tree state invalidates snapshot cleanly.
+    (proj / "pkg/deleted_later.py").unlink()
+    _write(
+        proj,
+        "tests/test_scoped.py",
+        """\
+from pkg.sub.helper import VAL
+
+def test_scoped():
+    assert VAL == 11
+""",
+    )
+    m4 = model.load(proj, dep_graph_cache_dir=dg)
+    assert m4.dep_graph is not None
+    assert m4.dep_graph.snapshot_hit is False
+    assert "pkg/deleted_later.py" not in m4.pool.inputs
+
+
+def test_failed_and_no_cache_runs_never_write_dep_graph_cache(tmp_path: Path):
+    """Failed runs, --no-cache, and dependency_graph.cache=false never write dep_graph_cache_dir."""
+    proj = tmp_path / "proj"
+    _write(
+        proj,
+        "pyproject.toml",
+        """\
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+
+[tool.pytest_telescope.dependency_graph]
+enabled = true
+""",
+    )
+    _write(proj, "pkg/__init__.py", "")
+    _write(proj, "pkg/mod.py", "X = 5\n")
+    _write(
+        proj,
+        "tests/test_f.py",
+        """\
+from pkg.mod import X
+
+def test_fail():
+    assert X == 999
+""",
+    )
+
+    dg_fail = tmp_path / "dg_fail"
+    res_fail = controller.run(proj, cache_dir=tmp_path / "c_fail", dep_graph_cache_dir=dg_fail)
+    assert res_fail["status"] == "failed"
+    assert not dg_fail.exists()
+
+    # Passing test with no_cache=True writes nothing to dep_graph_cache_dir.
+    _write(
+        proj,
+        "tests/test_f.py",
+        """\
+from pkg.mod import X
+
+def test_pass():
+    assert X == 5
+""",
+    )
+    dg_nocache = tmp_path / "dg_nocache"
+    res_nc = controller.run(
+        proj, cache_dir=tmp_path / "c_nc", dep_graph_cache_dir=dg_nocache, no_cache=True
+    )
+    assert res_nc["status"] == "passed"
+    assert not dg_nocache.exists()
+
+    # Passing test with dependency_graph.cache=false writes nothing to dep_graph_cache_dir.
+    _write(
+        proj,
+        "pyproject.toml",
+        """\
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+
+[tool.pytest_telescope.dependency_graph]
+enabled = true
+cache = false
+""",
+    )
+    dg_cfg_false = tmp_path / "dg_cfg_false"
+    res_cf = controller.run(proj, cache_dir=tmp_path / "c_cf", dep_graph_cache_dir=dg_cfg_false)
+    assert res_cf["status"] == "passed"
+    assert not dg_cfg_false.exists()
+
+    # Result cache reuse on a passing run STILL populates a fresh shared dep_graph_cache_dir.
+    _write(
+        proj,
+        "pyproject.toml",
+        """\
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+
+[tool.pytest_telescope.dependency_graph]
+enabled = true
+cache = true
+""",
+    )
+    warm_res_cache = tmp_path / "c_reused"
+    assert (
+        controller.run(proj, cache_dir=warm_res_cache, dep_graph_cache_dir=tmp_path / "dg_prime")[
+            "status"
+        ]
+        == "passed"
+    )
+    dg_fresh = tmp_path / "dg_fresh_after_reuse"
+    reused_run = controller.run(proj, cache_dir=warm_res_cache, dep_graph_cache_dir=dg_fresh)
+    assert reused_run["status"] == "passed"
+    assert reused_run["counts"]["reused"] == 1
+    assert model.load(proj, dep_graph_cache_dir=dg_fresh).dep_graph.snapshot_hit is True
+
+
+def test_corrupt_snapshot_budget_falls_back_and_fds_close_cleanly(tmp_path: Path, monkeypatch):
+    """Out-of-bounds snapshot budget falls back without crashing, and FDs are never leaked."""
+    proj = tmp_path / "proj"
+    _write(
+        proj,
+        "pyproject.toml",
+        """\
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+
+[tool.pytest_telescope.dependency_graph]
+enabled = true
+""",
+    )
+    _write(proj, "pkg/__init__.py", "")
+    _write(proj, "pkg/item.py", "K = 1\n")
+    _write(
+        proj,
+        "tests/test_fd.py",
+        """\
+from pkg.item import K
+
+def test_ok():
+    assert K == 1
+""",
+    )
+    dg = tmp_path / "dg"
+    m0 = model.load(proj, dep_graph_cache_dir=dg)
+    m0.dep_graph.flush_cache()
+
+    # Corrupt budget metadata inside snapshot JSON -> must rebuild cleanly instead of raising.
+    from pytest_telescope.dep_graph_store import SnapshotStore
+
+    orig_decode = SnapshotStore.decode_graph
+    monkeypatch.setattr(
+        SnapshotStore,
+        "decode_graph",
+        staticmethod(
+            lambda token: {
+                **(orig_decode(token) or {}),
+                "file_meta": {
+                    k: [v[0], v[1], markers.MAX_NODES + 50, v[3], v[4]]
+                    for k, v in (orig_decode(token) or {})["file_meta"].items()
+                },
+            }
+        ),
+    )
+    m_bad_budget = model.load(proj, dep_graph_cache_dir=dg)
+    assert m_bad_budget.dep_graph is not None
+    assert m_bad_budget.dep_graph.snapshot_hit is False
+    monkeypatch.undo()
+
+    # Verify plan, deps CLI, and run close all directory & SQLite descriptors cleanly.
+    def open_target_fds() -> set[str]:
+        targets = set()
+        for name in os.listdir("/proc/self/fd"):
+            try:
+                target = os.readlink(f"/proc/self/fd/{name}")
+            except OSError:
+                continue
+            if str(proj) in target or str(dg) in target:
+                targets.add(target)
+        return targets
+
+    before = open_target_fds()
+    plan.make_plan(proj, dep_graph_cache_dir=dg)
+    assert open_target_fds() == before
+    monkeypatch.chdir(proj)
+    assert controller.main(["deps", "--dep-graph-cache-dir", str(dg)]) == 0
+    assert open_target_fds() == before
+    assert (
+        controller.run(
+            proj, cache_dir=tmp_path / "c_fd", dep_graph_cache_dir=dg, collect_only=True
+        )["status"]
+        == "passed"
+    )
+    assert open_target_fds() == before
 
 
 def test_real_bubblewrap_execution_with_shared_dep_graph_cache(tmp_path: Path):
