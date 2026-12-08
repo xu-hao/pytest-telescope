@@ -775,8 +775,10 @@ ordinary-only runs never write to it.
 
 A whole-repository snapshot is keyed by the deterministic digest of the sorted scanned Python
 file entries `(rel_path, content_sha256, symlink_target)`, `absent_probes` (candidate missing
-`conftest.py`, shadowing root, and symlink paths), `[tool.pytest_telescope.dependency_graph]`
-configuration digest, and schema version. When another suite, shard, or worktree sees an
+`conftest.py`, in-package submodule, and symlink paths), `root_listings` (sorted top-level
+non-excluded Python module/package entry names for each `python_roots` and scanned sibling
+import directory), `[tool.pytest_telescope.dependency_graph]` configuration digest, and schema
+version (`dep-graph-snapshot-v2`). When another suite, shard, or worktree sees an
 unchanged repository tree matching a recorded snapshot, it restores the cached summaries,
 marker metadata, and Tarjan SCC static closures directly without re-parsing ASTs or
 recomputing Tarjan closures (while still re-expanding live non-Python edge globs). Any edit,

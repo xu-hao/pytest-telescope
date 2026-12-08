@@ -22,6 +22,7 @@ from pathlib import Path, PurePosixPath
 
 from . import markers
 from .dep_graph_store import (
+    SNAPSHOT_VERSION,
     SnapshotStore,
     SummaryStore,
     VerifiedDiskReader,
@@ -1399,6 +1400,8 @@ class DependencyGraph:
         self._file_meta_cache: dict[str, list] = {}
         self._ordinary_meta: dict[str, list] = {}
         self._parsed_cache: dict[str, tuple[object, int, int, tuple[dict, ...]]] = {}
+        self._dir_listings: dict[str, list[str] | None] = {}
+        self._dir_entry_sets: dict[str, frozenset[str] | None] = {}
         self._disk_reader = VerifiedDiskReader(self.root, self.excluded, self._excluded_memo)
         self._summary_store = SummaryStore(self.cache_dir) if self.cache_dir is not None else None
         self._snapshot_store = SnapshotStore(self.cache_dir) if self.cache_dir is not None else None
@@ -1436,6 +1439,15 @@ class DependencyGraph:
         self._symlink_cache[filename] = result
         return result
 
+    def _get_dir_entries(self, dir_rel: str) -> frozenset[str] | None:
+        if dir_rel in self._dir_entry_sets:
+            return self._dir_entry_sets[dir_rel]
+        entries = self._disk_reader.list_dir_entries(dir_rel)
+        self._dir_listings[dir_rel] = entries
+        entry_set = None if entries is None else frozenset(entries)
+        self._dir_entry_sets[dir_rel] = entry_set
+        return entry_set
+
     def _safe_absent_check(self, rel: str) -> bool:
         if not self._disk_reader.lexists(rel):
             return True
@@ -1449,7 +1461,20 @@ class DependencyGraph:
         disk_reg_checked: dict,
         disk_lnk_checked: dict,
         disk_abs_checked: dict,
+        disk_dir_checked: dict,
     ) -> bool:
+        root_listings = manifest_obj["root_listings"]
+        recorded_roots = {item[0] for item in root_listings}
+        if not set(self.config.python_roots).issubset(recorded_roots):
+            return False
+        for root_rel, expected_entries in root_listings:
+            if root_rel in disk_dir_checked:
+                actual_entries = disk_dir_checked[root_rel]
+            else:
+                actual_entries = self._disk_reader.list_dir_entries(root_rel)
+                disk_dir_checked[root_rel] = actual_entries
+            if actual_entries != expected_entries:
+                return False
         for item in manifest_obj["scanned_files"]:
             rel, sha, link = item
             if excluded_namespace(self.root, rel, self.excluded, self._excluded_memo):
@@ -1837,6 +1862,13 @@ class DependencyGraph:
                     return False
 
         # Commit validated state atomically.
+        dir_listings: dict[str, list[str] | None] = {}
+        dir_entry_sets: dict[str, frozenset[str] | None] = {}
+        for root_rel, entries in manifest_obj["root_listings"]:
+            dir_listings[root_rel] = None if entries is None else list(entries)
+            dir_entry_sets[root_rel] = None if entries is None else frozenset(entries)
+        self._dir_listings = dir_listings
+        self._dir_entry_sets = dir_entry_sets
         self._scanned_regular = scanned_regular
         self._scanned_links = scanned_links
         self._absent_probes = set(manifest_obj["absent_probes"])
@@ -1879,6 +1911,7 @@ class DependencyGraph:
         disk_reg_checked: dict[str, tuple[str, int, bytes | None] | None] = {}
         disk_lnk_checked: dict[str, str | None] = {}
         disk_abs_checked: dict[str, bool] = {}
+        disk_dir_checked: dict[str, list[str] | None] = {}
         first_candidate_shas: list[str] = []
         best_partial = None
 
@@ -1892,7 +1925,11 @@ class DependencyGraph:
                     item[1] for item in manifest_obj["scanned_files"] if item[2] is None
                 ]
             if not self._verify_manifest_on_disk(
-                manifest_obj, disk_reg_checked, disk_lnk_checked, disk_abs_checked
+                manifest_obj,
+                disk_reg_checked,
+                disk_lnk_checked,
+                disk_abs_checked,
+                disk_dir_checked,
             ):
                 continue
             graph_obj = SnapshotStore.decode_graph(graph_token)
@@ -1925,8 +1962,11 @@ class DependencyGraph:
                 self._snapshot_dirty = True
                 return
 
-        # Snapshot missed: preserve already-verified hashes (without keeping large buffers)
-        # and batch-load unchanged AST summaries in one SQLite query.
+        # Snapshot missed: preserve already-verified directory listings and hashes
+        # (without keeping large buffers) and batch-load unchanged AST summaries in one SQLite query.
+        for dir_rel, entries in disk_dir_checked.items():
+            self._dir_listings[dir_rel] = None if entries is None else list(entries)
+            self._dir_entry_sets[dir_rel] = None if entries is None else frozenset(entries)
         for rel, val in disk_reg_checked.items():
             if val is not None:
                 self._verified_regular[rel] = (val[0], val[1], None)
@@ -2070,16 +2110,28 @@ class DependencyGraph:
             ],
             key=lambda item: item[0],
         )
+        for root_rel in self.config.python_roots:
+            self._get_dir_entries(root_rel)
+        root_listings = sorted(
+            [
+                [rel, None if entries is None else list(entries)]
+                for rel, entries in self._dir_listings.items()
+            ],
+            key=lambda item: item[0],
+        )
         absent_probes = sorted(self._absent_probes)
         covered_files = sorted(self._covered_files)
-        tree_digest = compute_tree_digest(self.config_digest, scanned_files, absent_probes)
+        tree_digest = compute_tree_digest(
+            self.config_digest, scanned_files, absent_probes, root_listings
+        )
         manifest_obj = {
-            "version": "dep-graph-snapshot-v1",
+            "version": SNAPSHOT_VERSION,
             "tree_digest": tree_digest,
             "config_digest": self.config_digest,
             "scanned_files": scanned_files,
             "absent_probes": absent_probes,
             "covered_files": covered_files,
+            "root_listings": root_listings,
         }
 
         closure_pool: list[list[list[str]]] = []
@@ -2351,32 +2403,58 @@ class DependencyGraph:
             self._module_cache[cache_key] = None
             return None
 
+        top = parts[0]
+        top_py = f"{top}.py"
+        multi = len(parts) > 1
         rel_mod = "/".join(parts)
         found = None
-        for prefix in self._python_root_prefixes:
-            pkg_cand = f"{prefix}{rel_mod}/__init__.py"
-            if self._safe_symlink_chain(pkg_cand) is not None:
-                found = pkg_cand
-                break
-            mod_cand = f"{prefix}{rel_mod}.py"
-            if self._safe_symlink_chain(mod_cand) is not None:
-                found = mod_cand
-                break
+        for root_rel, prefix in zip(self.config.python_roots, self._python_root_prefixes):
+            entries = self._get_dir_entries(root_rel)
+            if entries is None:
+                continue
+            if multi:
+                if top not in entries:
+                    continue
+                pkg_cand = f"{prefix}{rel_mod}/__init__.py"
+                if self._safe_symlink_chain(pkg_cand) is not None:
+                    found = pkg_cand
+                    break
+                mod_cand = f"{prefix}{rel_mod}.py"
+                if self._safe_symlink_chain(mod_cand) is not None:
+                    found = mod_cand
+                    break
+            else:
+                if top in entries:
+                    pkg_cand = f"{prefix}{rel_mod}/__init__.py"
+                    if self._safe_symlink_chain(pkg_cand) is not None:
+                        found = pkg_cand
+                        break
+                if top_py in entries:
+                    mod_cand = f"{prefix}{rel_mod}.py"
+                    if self._safe_symlink_chain(mod_cand) is not None:
+                        found = mod_cand
+                        break
 
         # Sibling fallback for non-package test directories (matches pytest prepend mode).
         if found is None and imp_dir is not None and imp_dir != ".":
-            init_file = f"{imp_dir}/__init__.py"
-            if (
-                self._safe_symlink_chain(init_file) is None
-                and not (self.root / init_file).is_file()
-            ):
-                for cand in (
-                    f"{imp_dir}/{mod_name}/__init__.py",
-                    f"{imp_dir}/{mod_name}.py",
-                ):
-                    if self._safe_symlink_chain(cand) is not None:
-                        found = cand
-                        break
+            imp_entries = self._get_dir_entries(imp_dir)
+            if imp_entries is not None:
+                init_file = f"{imp_dir}/__init__.py"
+                is_pkg_dir = False
+                if "__init__.py" in imp_entries:
+                    is_pkg_dir = (
+                        self._safe_symlink_chain(init_file) is not None
+                        or (self.root / init_file).is_file()
+                    )
+                if not is_pkg_dir:
+                    if top in imp_entries:
+                        cand = f"{imp_dir}/{mod_name}/__init__.py"
+                        if self._safe_symlink_chain(cand) is not None:
+                            found = cand
+                    if found is None and top_py in imp_entries:
+                        cand = f"{imp_dir}/{mod_name}.py"
+                        if self._safe_symlink_chain(cand) is not None:
+                            found = cand
 
         self._module_cache[cache_key] = found
         return found
@@ -2408,7 +2486,12 @@ class DependencyGraph:
         for parent in (self.root / filename).parents:
             if not parent.is_relative_to(self.root):
                 break
-            rel = (parent / "conftest.py").relative_to(self.root).as_posix()
+            parent_rel = "." if parent == self.root else parent.relative_to(self.root).as_posix()
+            if parent_rel in self._dir_entry_sets:
+                entries = self._dir_entry_sets[parent_rel]
+                if entries is None or "conftest.py" not in entries:
+                    continue
+            rel = "conftest.py" if parent_rel == "." else f"{parent_rel}/conftest.py"
             if self._safe_symlink_chain(rel) is not None:
                 found.append(rel)
         found.reverse()
@@ -2559,13 +2642,18 @@ class DependencyGraph:
                                 edges.extend(resolved)
                                 sym_bindings[sym] = resolved
                 else:
-                    sub_mod_name = f"{full}.{name}" if full else name
-                    sub_file = self._resolve_module_file(sub_mod_name, importing_file=filename)
-                    if sub_file is not None:
-                        for init_file in self._package_init_files(sub_mod_name):
-                            edges.append((init_file, MODULE_NODE))
-                        edges.append((sub_file, MODULE_NODE))
-                        mod_bindings[asname] = sub_mod_name
+                    if (
+                        mod_file is None
+                        or mod_file == "__init__.py"
+                        or mod_file.endswith("/__init__.py")
+                    ):
+                        sub_mod_name = f"{full}.{name}" if full else name
+                        sub_file = self._resolve_module_file(sub_mod_name, importing_file=filename)
+                        if sub_file is not None:
+                            for init_file in self._package_init_files(sub_mod_name):
+                                edges.append((init_file, MODULE_NODE))
+                            edges.append((sub_file, MODULE_NODE))
+                            mod_bindings[asname] = sub_mod_name
                     if mod_file is not None:
                         sym_bindings[asname] = self._resolve_symbol(mod_file, name)
         return edges, sym_bindings, mod_bindings

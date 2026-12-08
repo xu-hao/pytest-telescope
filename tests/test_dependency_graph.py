@@ -1905,3 +1905,70 @@ def test_eager_light():
     res = controller.run(tmp_path, cache_dir=cache)
     assert res["status"] == "passed", res
     assert res["cases"]["passed"] == 3
+
+
+def test_python_roots_index_skips_absent_lstats_and_enforces_confinement(tmp_path, monkeypatch):
+    """Directory index avoids O(imports * roots) lstat probes and ignores escaping symlinks/venvs."""
+    import json
+
+    from pytest_telescope import dep_graph as dg_mod
+    from pytest_telescope import model as model_mod
+
+    proj = tmp_path / "proj"
+    outside = tmp_path / "outside"
+    _write(outside, "__init__.py", "LEAK = 1\n")
+
+    roots = [f"roots/r{i:02d}" for i in range(32)]
+    for i, r in enumerate(roots):
+        (proj / r).mkdir(parents=True, exist_ok=True)
+        if i == 0:
+            _write(proj, f"{r}/pkg/__init__.py", "")
+            _write(proj, f"{r}/pkg/mod.py", "A = 1\nB = 2\nC = 3\n")
+            _write(proj, f"{r}/my_venv/pyvenv.cfg", "home = /usr/bin\n")
+            _write(proj, f"{r}/my_venv/__init__.py", "BAD = 1\n")
+            (proj / f"{r}/escaped_pkg").symlink_to(outside)
+
+    _write(
+        proj,
+        "pyproject.toml",
+        '[tool.pytest.ini_options]\ntestpaths = ["tests"]\n\n'
+        "[tool.pytest_telescope.dependency_graph]\nenabled = true\n"
+        f"python_roots = {json.dumps(roots)}\n",
+    )
+    _write(
+        proj,
+        "tests/test_probes.py",
+        """\
+import os, sys, json, re, math, time, uuid, copy, enum, abc, io
+import pathlib, typing, collections, dataclasses, functools, itertools
+import logging, contextlib, hashlib, zlib, sqlite3, tempfile, stat
+import posixpath, fnmatch, ast, multiprocessing, threading, shutil
+from pkg.mod import A, B, C
+
+def test_ok():
+    assert A + B + C == 6 and os.path.join("a", "b")
+""",
+    )
+
+    probed_paths: list[str] = []
+    orig_follow = dg_mod._follow_safe_symlink_details
+
+    def spy_follow(root, rel, excluded, excluded_memo=None):
+        probed_paths.append(rel)
+        return orig_follow(root, rel, excluded, excluded_memo)
+
+    monkeypatch.setattr(dg_mod, "_follow_safe_symlink_details", spy_follow)
+
+    manifest = model_mod.load(proj)
+    assert manifest.dep_graph is not None
+    # None of the 30+ stdlib modules or pkg.mod.A/B/C symbols should trigger lstat probes!
+    assert not any("json" in p or "sqlite3" in p or "pkg/mod/A" in p for p in probed_paths)
+    assert len(manifest.dep_graph._absent_probes) < 15
+
+    # Directory index excludes venvs (pyvenv.cfg) and symlink directories (escaped_pkg).
+    r0_entries = manifest.dep_graph._get_dir_entries("roots/r00")
+    assert r0_entries is not None
+    assert "pkg" in r0_entries
+    assert "my_venv" not in r0_entries
+    assert "escaped_pkg" not in r0_entries
+    manifest.dep_graph.close_readers()

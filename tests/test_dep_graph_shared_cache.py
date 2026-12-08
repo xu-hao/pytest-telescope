@@ -1217,3 +1217,267 @@ def test_data_glob():
     assert m_after.dep_graph is not None
     assert m_after.dep_graph.snapshot_hit is True
     assert os.fspath(ext_dg.resolve()) == os.fspath(m_after.dep_graph.cache_dir)
+
+
+def test_multi_root_index_keeps_absent_probes_tiny_and_invalidates_soundly(tmp_path: Path):
+    """32-root repos keep absent_probes tiny, hit snapshots, and invalidate on shadowing/missing/symlink changes."""
+    from pytest_telescope.dep_graph_store import MAX_MANIFEST_BYTES, SNAPSHOT_VERSION
+
+    proj = tmp_path / "proj"
+    roots = [f"roots/r{i:02d}" for i in range(32)]
+    for i, r in enumerate(roots):
+        (proj / r).mkdir(parents=True, exist_ok=True)
+        if i < 3:
+            _write(proj, f"{r}/mod_{i}.py", f"VAL_{i} = {i + 1}\n")
+    _write(
+        proj,
+        "pyproject.toml",
+        "[tool.pytest.ini_options]\n"
+        f"pythonpath = {json.dumps(roots)}\n"
+        'testpaths = ["tests"]\n\n'
+        "[tool.pytest_telescope.dependency_graph]\nenabled = true\n"
+        f"python_roots = {json.dumps(roots)}\n",
+    )
+    imports = "\n".join(
+        [
+            "import os, sys, json, re, math, time, uuid, copy, enum, abc, io",
+            "import pathlib, typing, collections, dataclasses, functools, itertools",
+            "import logging, contextlib, hashlib, zlib, sqlite3, tempfile, stat",
+            "import posixpath, fnmatch, ast, multiprocessing, threading, shutil",
+            "import subprocess, inspect, traceback, warnings, weakref",
+            "from typing import Any, Optional",
+            "import pytest",
+        ]
+    )
+    for ti in range(3):
+        _write(
+            proj,
+            f"tests/sub_{ti}/test_{ti}.py",
+            f"{imports}\nfrom mod_{ti} import VAL_{ti}\n\n"
+            f"def test_ok_{ti}():\n    assert VAL_{ti} == {ti + 1} and os.sep and Any is not None\n",
+        )
+
+    dg = tmp_path / "dg"
+    m1 = model.load(proj, cache_dir=tmp_path / "c1", dep_graph_cache_dir=dg)
+    assert m1.dep_graph is not None
+    assert m1.dep_graph.snapshot_hit is False
+    try:
+        assert len(m1.dep_graph._absent_probes) < 25
+        built = m1.dep_graph._build_snapshot_payload()
+        assert built is not None
+        _, manifest_obj, _ = built
+        assert manifest_obj["version"] == SNAPSHOT_VERSION
+        manifest_bytes = len(
+            json.dumps(manifest_obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        )
+        assert manifest_bytes < 16 * 1024
+        assert manifest_bytes < MAX_MANIFEST_BYTES
+        recorded_roots = {item[0] for item in manifest_obj["root_listings"]}
+        assert set(roots) <= recorded_roots
+        m1.dep_graph.flush_cache()
+    finally:
+        m1.dep_graph.close_readers()
+
+    # Separate result cache_dir hits snapshot cleanly with zero misses.
+    m2 = model.load(proj, cache_dir=tmp_path / "c2", dep_graph_cache_dir=dg)
+    assert m2.dep_graph is not None
+    assert m2.dep_graph.snapshot_hit is True
+    assert m2.dep_graph.cache_misses == 0
+
+    # Adding an unrelated non-.py file under a python_root preserves snapshot hit.
+    _write(proj, "roots/r25/notes.txt", "unrelated\n")
+    m_txt = model.load(proj, cache_dir=tmp_path / "c2b", dep_graph_cache_dir=dg)
+    assert m_txt.dep_graph is not None
+    assert m_txt.dep_graph.snapshot_hit is True
+
+    # Adding a shadowing .py module in a previously empty root immediately invalidates.
+    _write(proj, "roots/r20/json.py", "SHADOW = 'py'\n")
+    m3 = model.load(proj, cache_dir=tmp_path / "c3", dep_graph_cache_dir=dg)
+    assert m3.dep_graph is not None
+    assert m3.dep_graph.snapshot_hit is False
+    assert "roots/r20/json.py" in m3.dep_graph.resolve_file_union("tests/sub_0/test_0.py")[0].inputs
+    m3.dep_graph.flush_cache()
+    m3.dep_graph.close_readers()
+
+    assert (
+        model.load(proj, cache_dir=tmp_path / "c3b", dep_graph_cache_dir=dg).dep_graph.snapshot_hit
+        is True
+    )
+
+    # Deleting the shadowing .py file removes it from closure cleanly.
+    (proj / "roots/r20/json.py").unlink()
+    m4 = model.load(proj, cache_dir=tmp_path / "c4", dep_graph_cache_dir=dg)
+    assert m4.dep_graph is not None
+    assert (
+        "roots/r20/json.py"
+        not in m4.dep_graph.resolve_file_union("tests/sub_0/test_0.py")[0].inputs
+    )
+
+    # Adding a shadowing package directory in another previously empty root invalidates immediately.
+    _write(proj, "roots/r15/typing/__init__.py", "Any = object()\nOptional = object()\n")
+    m5 = model.load(proj, cache_dir=tmp_path / "c5", dep_graph_cache_dir=dg)
+    assert m5.dep_graph is not None
+    assert m5.dep_graph.snapshot_hit is False
+    assert (
+        "roots/r15/typing/__init__.py"
+        in m5.dep_graph.resolve_file_union("tests/sub_1/test_1.py")[0].inputs
+    )
+    m5.dep_graph.flush_cache()
+    m5.dep_graph.close_readers()
+
+    # Renaming the top-level package directory invalidates and updates the closure.
+    (proj / "roots/r15/typing").rename(proj / "roots/r15/typing_alt")
+    m6 = model.load(proj, cache_dir=tmp_path / "c6", dep_graph_cache_dir=dg)
+    assert m6.dep_graph is not None
+    assert m6.dep_graph.snapshot_hit is False
+    assert (
+        "roots/r15/typing/__init__.py"
+        not in m6.dep_graph.resolve_file_union("tests/sub_1/test_1.py")[0].inputs
+    )
+
+    # Direct DependencyGraph tests for missing python_root creation, symlink replacement, and v1 ignore.
+    direct_proj = tmp_path / "direct_proj"
+    _write(direct_proj, "roots/live/mod_live.py", "Z = 1\n")
+    _write(
+        direct_proj,
+        "tests/test_d.py",
+        "import json\nfrom mod_live import Z\n\ndef test_d():\n    assert Z == 1\n",
+    )
+    direct_dg = tmp_path / "direct_dg"
+    direct_cfg = dep_graph.DepGraphConfig(
+        enabled=True,
+        default_scoped=True,
+        python_roots=("roots/missing", "roots/live"),
+        include_conftest=True,
+        cache=True,
+        edges={},
+        overrides={},
+    )
+
+    def _run_direct() -> dep_graph.DependencyGraph:
+        g = dep_graph.DependencyGraph(
+            direct_proj,
+            direct_cfg,
+            dep_graph_cache_dir=direct_dg,
+            excluded=set(),
+            budget=[100_000],
+            max_visits=100_000,
+            expanded_fn=lambda items, label, missing=False: [],
+            bundles={},
+            distributions={},
+        )
+        g.preload_cache(["tests/test_d.py"])
+        g.resolve_file_union("tests/test_d.py")
+        g.flush_cache()
+        g.close_readers()
+        return g
+
+    gd1 = _run_direct()
+    assert gd1.snapshot_hit is False
+    assert _run_direct().snapshot_hit is True
+
+    # Creating the previously missing python_root invalidates cleanly.
+    _write(direct_proj, "roots/missing/json.py", "X = 9\n")
+    gd2 = _run_direct()
+    assert gd2.snapshot_hit is False
+    assert "roots/missing/json.py" in gd2.resolve_file_union("tests/test_d.py")[0].inputs
+    gd2.close_readers()
+
+    # Replacing a live python_root with a symlink invalidates cleanly without following the symlink.
+    outside_dir = tmp_path / "outside_root"
+    _write(outside_dir, "evil.py", "EVIL = 1\n")
+    import shutil
+
+    shutil.rmtree(direct_proj / "roots/live")
+    (direct_proj / "roots/live").symlink_to(outside_dir)
+    gd3 = _run_direct()
+    assert gd3.snapshot_hit is False
+    assert gd3._get_dir_entries("roots/live") is None
+    gd3.close_readers()
+
+    # Legacy v1 head metadata is ignored without raising.
+    legacy_dg = tmp_path / "legacy_dg"
+    (legacy_dg / "heads").mkdir(parents=True, exist_ok=True)
+    (legacy_dg / "heads" / f"{gd3.config_digest}.json").write_text(
+        json.dumps(
+            {
+                "version": "dep-graph-snapshot-v1",
+                "config_digest": gd3.config_digest,
+                "heads": ["a" * 64],
+            }
+        ),
+        encoding="utf-8",
+    )
+    g_legacy = dep_graph.DependencyGraph(
+        direct_proj,
+        direct_cfg,
+        dep_graph_cache_dir=legacy_dg,
+        excluded=set(),
+        budget=[100_000],
+        max_visits=100_000,
+        expanded_fn=lambda items, label, missing=False: [],
+        bundles={},
+        distributions={},
+    )
+    g_legacy.preload_cache(["tests/test_d.py"])
+    assert g_legacy.snapshot_hit is False
+    g_legacy.close_readers()
+
+
+def test_real_bubblewrap_multi_root_snapshot_and_shadow_invalidation(tmp_path: Path):
+    """Real Bubblewrap run across 32 python_roots hits snapshot and invalidates when a root shadows."""
+    proj = tmp_path / "proj"
+    roots = [f"roots/r{i:02d}" for i in range(32)]
+    for i, r in enumerate(roots):
+        (proj / r).mkdir(parents=True, exist_ok=True)
+        if i == 0:
+            _write(proj, f"{r}/app_helper.py", "VAL = 7\n")
+    _write(
+        proj,
+        "pyproject.toml",
+        "[tool.pytest.ini_options]\n"
+        f"pythonpath = {json.dumps(roots)}\n"
+        'testpaths = ["tests"]\n\n'
+        "[tool.pytest_telescope.dependency_graph]\nenabled = true\n"
+        f"python_roots = {json.dumps(roots)}\n",
+    )
+    _write(
+        proj,
+        "tests/test_bwrap_roots.py",
+        """\
+import colorsys
+import os
+from pathlib import Path
+from app_helper import VAL
+
+def test_multi_root_bwrap():
+    assert VAL == 7 and os.sep
+    shadow_path = Path("roots/r31/colorsys.py")
+    if shadow_path.exists():
+        assert colorsys.SHADOW_MARKER == 123
+    else:
+        assert colorsys.rgb_to_hls(1.0, 0.0, 0.0)[0] == 0.0
+""",
+    )
+
+    dg = tmp_path / "dg"
+    r1 = controller.run(proj, cache_dir=tmp_path / "c1", dep_graph_cache_dir=dg)
+    assert r1["status"] == "passed", r1
+
+    m_warm = model.load(proj, cache_dir=tmp_path / "c2", dep_graph_cache_dir=dg)
+    assert m_warm.dep_graph is not None
+    assert m_warm.dep_graph.snapshot_hit is True
+    assert len(m_warm.dep_graph._absent_probes) < 25
+
+    r2 = controller.run(proj, cache_dir=tmp_path / "c2", dep_graph_cache_dir=dg)
+    assert r2["status"] == "passed", r2
+
+    # Add shadowing module into root 31 -> snapshot misses and Bubblewrap mounts the new module.
+    _write(proj, "roots/r31/colorsys.py", "SHADOW_MARKER = 123\n")
+    m_shadow = model.load(proj, cache_dir=tmp_path / "c3", dep_graph_cache_dir=dg)
+    assert m_shadow.dep_graph is not None
+    assert m_shadow.dep_graph.snapshot_hit is False
+    assert "roots/r31/colorsys.py" in m_shadow.pool.inputs
+
+    r3 = controller.run(proj, cache_dir=tmp_path / "c3", dep_graph_cache_dir=dg)
+    assert r3["status"] == "passed", r3
