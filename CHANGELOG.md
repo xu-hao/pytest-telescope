@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- **Index `python_roots` top-level entries to eliminate `O(imports * roots)` absent probes.**
+  `DependencyGraph` now scans each configured `python_roots` entry and non-package import
+  directory once via `VerifiedDiskReader.list_dir_entries()` (`os.scandir` without following
+  symlinks and respecting excluded directories and Python-environment boundaries) and skips
+  roots whose top-level entry set contains neither `<top>` nor `<top>.py` with zero `lstat`
+  syscalls and zero `_absent_probes` entries. Also skips submodule probing when `from mod import`
+  targets a non-package `.py` file, and bumps the whole-repo snapshot manifest schema to
+  `dep-graph-snapshot-v2` with `root_listings` verification on disk so adding, removing, or
+  renaming shadowing modules/packages or changing `python_roots` directories/symlinks
+  invalidates snapshots soundly while keeping manifests well within `MAX_MANIFEST_BYTES`.
+
 ## 0.3.2
 
 ### Features

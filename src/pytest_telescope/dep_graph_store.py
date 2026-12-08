@@ -8,8 +8,9 @@ Provides:
   writers with ``busy_timeout``, bounded capacity, and automatic corruption recovery.
 - ``SnapshotStore``: lock-free content-addressed whole-graph snapshots keyed by
   ``tree_digest`` (covering all scanned Python files' ``(rel_path, content_sha256, symlink_target)``,
-  probed absent paths, ``config_digest``, and schema version), using a compact two-section
-  compressed envelope so mismatched candidates fail before decompressing the graph body.
+  probed absent paths, ``root_listings`` top-level directory indices, ``config_digest``, and schema
+  version), using a compact two-section compressed envelope so mismatched candidates fail before
+  decompressing the graph body.
 """
 
 import contextlib
@@ -30,9 +31,15 @@ try:
 except ModuleNotFoundError:
     fcntl = None
 
-from .model import DeclarationError, InfrastructureError, canonical_path, excluded_namespace
+from .model import (
+    DeclarationError,
+    InfrastructureError,
+    canonical_path,
+    excluded_namespace,
+    excluded_path,
+)
 
-SNAPSHOT_VERSION = "dep-graph-snapshot-v1"
+SNAPSHOT_VERSION = "dep-graph-snapshot-v2"
 SNAPSHOT_MAGIC = b"PTDG1\n"
 DB_FILENAME = "summaries.sqlite3"
 REPAIR_LOCK_FILENAME = ".repair.lock"
@@ -321,6 +328,58 @@ class VerifiedDiskReader:
             return True
         except OSError:
             return False
+
+    def list_dir_entries(self, dir_rel: str) -> list[str] | None:
+        """List sorted direct Python module/package entry names without following symlinks."""
+        if dir_rel != ".":
+            if not canonical_path(dir_rel):
+                return None
+            try:
+                if excluded_namespace(self.root, dir_rel, self.excluded, self.excluded_memo):
+                    return None
+            except (OSError, DeclarationError):
+                return None
+            parent_rel = dir_rel
+        else:
+            parent_rel = ""
+        dfd = self._get_dir_fd(parent_rel)
+        if dfd is None:
+            return None
+        entries: list[str] = []
+        try:
+            with os.scandir(dfd) as it:
+                for entry in it:
+                    name = entry.name
+                    if name.endswith(".py"):
+                        if not name[:-3].isidentifier():
+                            continue
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                continue
+                        except OSError:
+                            continue
+                        child_rel = name if dir_rel == "." else f"{dir_rel}/{name}"
+                        if excluded_path(child_rel, self.excluded):
+                            continue
+                        entries.append(name)
+                    elif name.isidentifier():
+                        try:
+                            if not entry.is_dir(follow_symlinks=False):
+                                continue
+                        except OSError:
+                            continue
+                        child_rel = name if dir_rel == "." else f"{dir_rel}/{name}"
+                        try:
+                            if excluded_namespace(
+                                self.root, child_rel, self.excluded, self.excluded_memo
+                            ):
+                                continue
+                        except (OSError, DeclarationError):
+                            continue
+                        entries.append(name)
+        except OSError:
+            return None
+        return sorted(set(entries))
 
     def close(self) -> None:
         for fd in list(self._dir_fds.values()):
@@ -636,12 +695,14 @@ def compute_tree_digest(
     config_digest: str,
     scanned_files: list[list],
     absent_probes: list[str],
+    root_listings: list[list] | None = None,
 ) -> str:
     payload = {
         "version": SNAPSHOT_VERSION,
         "config_digest": config_digest,
         "scanned_files": scanned_files,
         "absent_probes": absent_probes,
+        "root_listings": [] if root_listings is None else root_listings,
     }
     return hashlib.sha256(
         json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -794,7 +855,13 @@ class SnapshotStore:
         scanned = manifest.get("scanned_files")
         absent = manifest.get("absent_probes")
         covered = manifest.get("covered_files")
-        if type(scanned) is not list or type(absent) is not list or type(covered) is not list:
+        root_listings = manifest.get("root_listings")
+        if (
+            type(scanned) is not list
+            or type(absent) is not list
+            or type(covered) is not list
+            or type(root_listings) is not list
+        ):
             return False
         for item in scanned:
             if type(item) is not list or len(item) != 3:
@@ -814,7 +881,34 @@ class SnapshotStore:
         for rel in covered:
             if not canonical_path(rel):
                 return False
-        return compute_tree_digest(config_digest, scanned, absent) == tree_digest
+        prev_root: str | None = None
+        for item in root_listings:
+            if type(item) is not list or len(item) != 2:
+                return False
+            root_rel, entries = item
+            if type(root_rel) is not str or (root_rel != "." and not canonical_path(root_rel)):
+                return False
+            if prev_root is not None and root_rel <= prev_root:
+                return False
+            prev_root = root_rel
+            if entries is not None:
+                if type(entries) is not list:
+                    return False
+                prev_name: str | None = None
+                for name in entries:
+                    if (
+                        type(name) is not str
+                        or not name
+                        or name in (".", "..")
+                        or "/" in name
+                        or "\\" in name
+                        or "\x00" in name
+                    ):
+                        return False
+                    if prev_name is not None and name <= prev_name:
+                        return False
+                    prev_name = name
+        return compute_tree_digest(config_digest, scanned, absent, root_listings) == tree_digest
 
     def write_snapshot(
         self,

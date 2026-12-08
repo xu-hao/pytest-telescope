@@ -149,7 +149,8 @@ def test_anchored_glob_skips_unrelated_sibling_trees(tmp_path, monkeypatch):
     original = os.scandir
 
     def scandir(path):
-        scanned.append(Path(path))
+        if not isinstance(path, int):
+            scanned.append(Path(path))
         return original(path)
 
     monkeypatch.setattr(os, "scandir", scandir)
@@ -208,7 +209,8 @@ def test_distinct_globs_reuse_anchor_scan_but_charge_each_pattern(tmp_path, monk
     original = os.scandir
 
     def scandir(path):
-        scanned.append(Path(path))
+        if not isinstance(path, int):
+            scanned.append(Path(path))
         return original(path)
 
     monkeypatch.setattr(os, "scandir", scandir)
