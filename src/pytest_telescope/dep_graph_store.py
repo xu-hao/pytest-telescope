@@ -332,9 +332,12 @@ class VerifiedDiskReader:
     def list_dir_entries(self, dir_rel: str) -> list[str] | None:
         """List sorted direct Python module/package entry names without following symlinks."""
         if dir_rel != ".":
-            if not canonical_path(dir_rel) or excluded_namespace(
-                self.root, dir_rel, self.excluded, self.excluded_memo
-            ):
+            if not canonical_path(dir_rel):
+                return None
+            try:
+                if excluded_namespace(self.root, dir_rel, self.excluded, self.excluded_memo):
+                    return None
+            except (OSError, DeclarationError):
                 return None
             parent_rel = dir_rel
         else:
@@ -366,15 +369,17 @@ class VerifiedDiskReader:
                         except OSError:
                             continue
                         child_rel = name if dir_rel == "." else f"{dir_rel}/{name}"
-                        if excluded_namespace(
-                            self.root, child_rel, self.excluded, self.excluded_memo
-                        ):
+                        try:
+                            if excluded_namespace(
+                                self.root, child_rel, self.excluded, self.excluded_memo
+                            ):
+                                continue
+                        except (OSError, DeclarationError):
                             continue
                         entries.append(name)
         except OSError:
             return None
-        entries.sort()
-        return entries
+        return sorted(set(entries))
 
     def close(self) -> None:
         for fd in list(self._dir_fds.values()):

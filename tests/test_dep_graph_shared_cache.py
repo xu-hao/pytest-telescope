@@ -1335,6 +1335,61 @@ def test_multi_root_index_keeps_absent_probes_tiny_and_invalidates_soundly(tmp_p
         not in m6.dep_graph.resolve_file_union("tests/sub_1/test_1.py")[0].inputs
     )
 
+    # Adding a valid in-root symlinked .py module invalidates snapshot cleanly.
+    _write(proj, "roots/r20/_real_alias.py", "ALIAS_V = 42\n")
+    (proj / "roots/r19/alias_mod.py").symlink_to("../r20/_real_alias.py")
+    _write(
+        proj,
+        "tests/sub_0/test_0.py",
+        f"{imports}\nimport alias_mod\nfrom mod_0 import VAL_0\n\n"
+        "def test_ok_0():\n    assert VAL_0 == 1 and alias_mod.ALIAS_V == 42\n",
+    )
+    m_sym = model.load(proj, cache_dir=tmp_path / "c6a", dep_graph_cache_dir=dg)
+    assert m_sym.dep_graph is not None
+    assert m_sym.dep_graph.snapshot_hit is False
+    sym_inputs = m_sym.dep_graph.resolve_file_union("tests/sub_0/test_0.py")[0].inputs
+    assert "roots/r19/alias_mod.py" in sym_inputs
+    assert "roots/r20/_real_alias.py" in sym_inputs
+    m_sym.dep_graph.flush_cache()
+    m_sym.dep_graph.close_readers()
+    assert (
+        model.load(proj, cache_dir=tmp_path / "c6b", dep_graph_cache_dir=dg).dep_graph.snapshot_hit
+        is True
+    )
+
+    # Adding a PEP 420 namespace package dir (no __init__.py) invalidates and resolves submodule.
+    _write(proj, "roots/r18/ns_pkg/sub.py", "NS = 88\n")
+    _write(
+        proj,
+        "tests/sub_0/test_0.py",
+        f"{imports}\nimport alias_mod\nfrom ns_pkg import sub\nfrom mod_0 import VAL_0\n\n"
+        "def test_ok_0():\n    assert VAL_0 == 1 and alias_mod.ALIAS_V == 42 and sub.NS == 88\n",
+    )
+    m_ns = model.load(proj, cache_dir=tmp_path / "c6c", dep_graph_cache_dir=dg)
+    assert m_ns.dep_graph is not None
+    assert m_ns.dep_graph.snapshot_hit is False
+    assert (
+        "roots/r18/ns_pkg/sub.py"
+        in m_ns.dep_graph.resolve_file_union("tests/sub_0/test_0.py")[0].inputs
+    )
+    m_ns.dep_graph.flush_cache()
+    m_ns.dep_graph.close_readers()
+    assert (
+        model.load(proj, cache_dir=tmp_path / "c6d", dep_graph_cache_dir=dg).dep_graph.snapshot_hit
+        is True
+    )
+
+    # Adding conftest.py in an indexed sibling import dir invalidates immediately.
+    _write(proj, "tests/sub_0/conftest.py", "import pytest\n")
+    m_cf = model.load(proj, cache_dir=tmp_path / "c6e", dep_graph_cache_dir=dg)
+    assert m_cf.dep_graph is not None
+    assert m_cf.dep_graph.snapshot_hit is False
+    assert (
+        "tests/sub_0/conftest.py"
+        in m_cf.dep_graph.resolve_file_union("tests/sub_0/test_0.py")[0].inputs
+    )
+    m_cf.dep_graph.close_readers()
+
     # Direct DependencyGraph tests for missing python_root creation, symlink replacement, and v1 ignore.
     direct_proj = tmp_path / "direct_proj"
     _write(direct_proj, "roots/live/mod_live.py", "Z = 1\n")
@@ -1376,6 +1431,51 @@ def test_multi_root_index_keeps_absent_probes_tiny_and_invalidates_soundly(tmp_p
     assert gd1.snapshot_hit is False
     assert _run_direct().snapshot_hit is True
 
+    # Adding conftest.py directly inside an indexed root (".") invalidates cleanly.
+    root_dot_proj = tmp_path / "root_dot_proj"
+    _write(root_dot_proj, "pkg/helper.py", "H = 1\n")
+    _write(
+        root_dot_proj,
+        "tests/test_dot.py",
+        "from pkg.helper import H\n\ndef test_dot():\n    assert H == 1\n",
+    )
+    root_dot_dg = tmp_path / "root_dot_dg"
+    root_dot_cfg = dep_graph.DepGraphConfig(
+        enabled=True,
+        default_scoped=True,
+        python_roots=(".",),
+        include_conftest=True,
+        cache=True,
+        edges={},
+        overrides={},
+    )
+
+    def _run_dot() -> dep_graph.DependencyGraph:
+        g = dep_graph.DependencyGraph(
+            root_dot_proj,
+            root_dot_cfg,
+            dep_graph_cache_dir=root_dot_dg,
+            excluded=set(),
+            budget=[100_000],
+            max_visits=100_000,
+            expanded_fn=lambda items, label, missing=False: [],
+            bundles={},
+            distributions={},
+        )
+        g.preload_cache(["tests/test_dot.py"])
+        g.resolve_file_union("tests/test_dot.py")
+        g.flush_cache()
+        g.close_readers()
+        return g
+
+    assert _run_dot().snapshot_hit is False
+    assert _run_dot().snapshot_hit is True
+    _write(root_dot_proj, "conftest.py", "VAL = 2\n")
+    gd_cf = _run_dot()
+    assert gd_cf.snapshot_hit is False
+    assert "conftest.py" in gd_cf.resolve_file_union("tests/test_dot.py")[0].inputs
+    gd_cf.close_readers()
+
     # Creating the previously missing python_root invalidates cleanly.
     _write(direct_proj, "roots/missing/json.py", "X = 9\n")
     gd2 = _run_direct()
@@ -1393,7 +1493,35 @@ def test_multi_root_index_keeps_absent_probes_tiny_and_invalidates_soundly(tmp_p
     gd3 = _run_direct()
     assert gd3.snapshot_hit is False
     assert gd3._get_dir_entries("roots/live") is None
+    assert "roots/live/mod_live.py" not in gd3.resolve_file_union("tests/test_d.py")[0].inputs
     gd3.close_readers()
+
+    # SnapshotStore._valid_manifest rejects unsorted, duplicate, and malformed root_listings.
+    from pytest_telescope.dep_graph_store import SnapshotStore, compute_tree_digest
+
+    base_manifest = {
+        "version": SNAPSHOT_VERSION,
+        "config_digest": gd3.config_digest,
+        "scanned_files": [],
+        "absent_probes": [],
+        "covered_files": [],
+    }
+    for bad_rl in (
+        [["b", []], ["a", []]],
+        [["a", []], ["a", []]],
+        [["a", ["z.py", "a.py"]]],
+        [["a", ["dup.py", "dup.py"]]],
+        [["../escape", []]],
+        [["a", ["sub/escape.py"]]],
+        [["a", ["."]]],
+        [["a", "not-a-list"]],
+    ):
+        td = compute_tree_digest(gd3.config_digest, [], [], bad_rl)
+        assert not SnapshotStore._valid_manifest(
+            {**base_manifest, "tree_digest": td, "root_listings": bad_rl},
+            td,
+            gd3.config_digest,
+        )
 
     # Legacy v1 head metadata is ignored without raising.
     legacy_dg = tmp_path / "legacy_dg"

@@ -1926,12 +1926,20 @@ def test_python_roots_index_skips_absent_lstats_and_enforces_confinement(tmp_pat
             _write(proj, f"{r}/pkg/mod.py", "A = 1\nB = 2\nC = 3\n")
             _write(proj, f"{r}/my_venv/pyvenv.cfg", "home = /usr/bin\n")
             _write(proj, f"{r}/my_venv/__init__.py", "BAD = 1\n")
+            # Unrelated sibling dirs with symlinked or directory pyvenv.cfg must be safely
+            # excluded without dropping the rest of the python_root or crashing model.load().
+            _write(proj, f"{r}/sym_cfg_dir/__init__.py", "BAD = 2\n")
+            (proj / f"{r}/sym_cfg_dir/pyvenv.cfg").symlink_to(outside / "__init__.py")
+            (proj / f"{r}/dir_cfg_dir/pyvenv.cfg").mkdir(parents=True)
+            _write(proj, f"{r}/dir_cfg_dir/__init__.py", "BAD = 3\n")
             (proj / f"{r}/escaped_pkg").symlink_to(outside)
+            _write(proj, f"{r}/conftest.py", "ROOT_CF = 1\n")
 
     _write(
         proj,
         "pyproject.toml",
         '[tool.pytest.ini_options]\ntestpaths = ["tests"]\n\n'
+        '[tool.pytest_telescope]\ntest_roots = ["tests"]\n\n'
         "[tool.pytest_telescope.dependency_graph]\nenabled = true\n"
         f"python_roots = {json.dumps(roots)}\n",
     )
@@ -1965,10 +1973,24 @@ def test_ok():
     assert not any("json" in p or "sqlite3" in p or "pkg/mod/A" in p for p in probed_paths)
     assert len(manifest.dep_graph._absent_probes) < 15
 
-    # Directory index excludes venvs (pyvenv.cfg) and symlink directories (escaped_pkg).
+    # Directory index excludes venvs (including symlinked/dir pyvenv.cfg) and symlink dirs,
+    # while still indexing sibling packages and conftest.py cleanly.
     r0_entries = manifest.dep_graph._get_dir_entries("roots/r00")
     assert r0_entries is not None
     assert "pkg" in r0_entries
+    assert "conftest.py" in r0_entries
     assert "my_venv" not in r0_entries
+    assert "sym_cfg_dir" not in r0_entries
+    assert "dir_cfg_dir" not in r0_entries
     assert "escaped_pkg" not in r0_entries
+
+    # Guard also handles a python_root itself acquiring a symlinked pyvenv.cfg without raising.
+    from pytest_telescope.dep_graph_store import VerifiedDiskReader
+
+    (proj / "roots/r01/pyvenv.cfg").symlink_to(outside / "__init__.py")
+    fresh_reader = VerifiedDiskReader(proj, set(), {})
+    try:
+        assert fresh_reader.list_dir_entries("roots/r01") is None
+    finally:
+        fresh_reader.close()
     manifest.dep_graph.close_readers()
