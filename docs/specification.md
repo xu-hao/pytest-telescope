@@ -261,7 +261,7 @@ inputs = ["data/page.html"]
 | `cache` | `true` | `false` bypasses reading and writing the dependency-graph cache, as `--no-cache` does. |
 | `cache_dir` | `<cache_dir>/dep_graph` | Shared cache location, relative to the project root or absolute. `--dep-graph-cache-dir` and the `dep_graph_cache_dir` Python keyword take precedence. Cannot be the project root. |
 | `edges` | `{}` | Maps a source node (`path.py::<module>`, `path.py::name`, or `path.py::Class.method`) to direct targets: Python nodes or non-Python paths and globs. Every case that reaches the source inherits the targets and their closure. |
-| `overrides` | `{}` | Keyed by `path.py` or `path.py::name`. Accepts `telescoped`, `discover` (`false` disables discovery for the target), `inputs`, `edges`, `bundles`, `distributions`, `env`, `tools`, `absent`, and `cache`. `telescoped = false` cannot be combined with `inputs`, `bundles`, `distributions`, `env`, `tools` or `absent` (`cache` is allowed). |
+| `overrides` | `{}` | Keyed by `path.py` or `path.py::name`. Accepts `telescoped`, `discover` (`false` disables discovery for the target), `inputs`, `edges`, `bundles`, `distributions`, `env`, `tools`, `absent`, and `cache`. `telescoped = false` cannot be combined with non-empty `inputs`, `edges`, `bundles`, `distributions`, `env`, `tools` or `absent` (`discover` and `cache` are allowed). |
 
 Discovered files remain subject to the
 [one-path rule](bubblewrap.md#one-path-for-every-file) like declared inputs.

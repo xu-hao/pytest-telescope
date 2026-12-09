@@ -42,7 +42,8 @@ build inputs. Modules the test imports come from the
 [dependency graph](specification.md#dependency-graph) when they lie under
 `python_roots`; `inputs` is for data files and modules the graph cannot resolve. Here
 `addon.py` is loaded through an entry point rather than an import statement, and
-`packages/core` is not a default Python root, so both modules are declared explicitly;
+`packages/core` is not a default Python root, so the `core` bundle declares `packages/core/core.py` and `test_entry_point` declares
+`packages/addon/addon.py` explicitly;
 alternatively, add `packages/core` and `packages/addon` to `python_roots` and use
 `dependency_graph.edges` for the entry-point target. Ordinary cases receive no generated metadata.
 
