@@ -43,9 +43,12 @@ def test_variant(value): ...
 ```
 
 Module/class/function/parameter declarations are additive. A literal `inputs`,
-`bundles`, `distributions`, `env` or `tools` field makes a case scoped, including an empty list.
-Its effective scope is the union of those inherited declarations, project defaults,
-containing test source and configuration source. A policy-only `cache=False` marker or
+`bundles`, `distributions`, `env` or `tools` field makes a case scoped, including an empty list,
+even when `default_scoped = false`; an explicit `telescoped=False` on a deeper owner
+(class, function or parameter) or a per-definition `telescoped = false` override still
+takes priority over an outer scope field. Its effective scope is the union of the files the
+dependency graph discovers, those inherited declarations, project defaults, containing
+test source and configuration source. A policy-only `cache=False` marker or
 absence assertion does not make a case scoped. Any inherited `cache=False` disables
 successful-result reuse for that item.
 
@@ -520,10 +523,10 @@ env = ["FEATURE_VARIANT"]
 max_visits = 200000
 
 [tool.pytest_telescope.defaults]
-inputs = ["tests/conftest.py"]
+inputs = ["tests/data/shared.json"]
 
 [tool.pytest_telescope.bundles.application]
-inputs = ["app/__init__.py", "app/parser.py"]
+inputs = ["app/templates"]
 absent = ["app/local_override.json"]
 
 [tool.pytest_telescope.execution]

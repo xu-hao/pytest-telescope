@@ -38,8 +38,14 @@ def test_entry_point():
 `distributions` is additive in markers, defaults, and bundles. Like `inputs` and
 `bundles`, a literal marker field makes a case scoped, including an empty list. A scoped
 case receives only its effective distribution names, their metadata source and declared
-build inputs. Declare application source separately in `inputs` if the test imports
-the package. Ordinary cases receive no generated metadata.
+build inputs. Modules the test imports come from the
+[dependency graph](specification.md#dependency-graph) when they lie under
+`python_roots`; `inputs` is for data files and modules the graph cannot resolve. Here
+`addon.py` is loaded through an entry point rather than an import statement, and
+`packages/core` is not a default Python root, so the `core` bundle declares `packages/core/core.py` and `test_entry_point` declares
+`packages/addon/addon.py` explicitly;
+alternatively, add `packages/core` and `packages/addon` to `python_roots` and use
+`dependency_graph.edges` for the entry-point target. Ordinary cases receive no generated metadata.
 
 Version 1 supports static `[project]` name, version, description, requires-python,
 dependencies, optional-dependencies, scripts, gui-scripts and entry-points. All fields
@@ -191,8 +197,10 @@ Optional `cwd` sets the sessions' working directory independently and defaults t
 relative to the outer project. For example, `root = "packages/core"` with `cwd = "."`
 preserves an invocation from the workspace directory with a nested pytest root.
 Configuration supports pytest.ini, .pytest.ini, pyproject.toml,
-tox.ini and setup.cfg; unsupported configuration syntax refuses. Scoped cases must
-declare applicable conftest files and common collection support. A case's test source
+tox.ini and setup.cfg; unsupported configuration syntax refuses. Applicable `conftest.py`
+files and their imports are discovered by the
+[dependency graph](specification.md#dependency-graph); scoped cases declare other
+collection support, such as data files. A case's test source
 is automatic. Project and suite configuration files enter a scope as raw files only
 through explicit `inputs` or selected `distributions`. With no suites, the root suite
 remains the default.
