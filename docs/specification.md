@@ -20,19 +20,24 @@ def test_red(): ...
 
 | Marker field | Meaning |
 | --- | --- |
-| `inputs=["path", "data/*.json"]` | Explicit project paths, directories, and globs. Makes the case scoped, including when empty. |
+| `inputs=["path", "data/*.json"]` | Explicit project paths, directories, and globs for files the [dependency graph](#dependency-graph) cannot discover, such as data files. Makes the case scoped, including when empty. |
 | `bundles=["pricing"]` | Reusable project declarations. Also makes the case scoped, including when empty. |
 | `distributions=["core"]` | Select configured `pep621-static-v1` or `editable-v1` project distributions. Also makes the case scoped, including when empty. |
 | `env=["OPTIONAL_FEATURE"]` | Forward and key named environment variables for this scope. Also makes the case scoped, including when empty. |
 | `tools=["frontend"]` | Select registered frozen tool/runtime closures. Also makes the case scoped, including when empty. |
 | `absent=["app/local_override.json"]` | Assert explicit paths are absent in the source project; does not make a case scoped. |
 | `cache=False` | Never reuse or record success for this case; does not make a case scoped. |
+| `telescoped=False` / `telescoped=True` | Opt out to ordinary execution, or opt in when `default_scoped = false` or inside an opted-out scope. `telescoped=False` cannot be combined with scope fields in the same call. |
 
 There is no `git` field: frozen Git history is not supported.
 
-Without an `inputs`, `bundles`, `distributions`, `env` or `tools` field on or above it, a case is
-ordinary: it runs in an ordinary pytest session every time, with no sandbox and no cache.
-Project defaults alone do not make it scoped. A scoped case sees exactly the union of its
+By default every case in a configured suite is scoped, and the
+[dependency graph](#dependency-graph) supplies its Python imports and `conftest.py`
+fixtures. A case opted out with `telescoped=False` is ordinary: it runs in an ordinary
+pytest session every time, with no sandbox and no cache. With `default_scoped = false` or
+`enabled = false`, a case without `telescoped=True` or an `inputs`, `bundles`,
+`distributions`, `env` or `tools` field on or above it is ordinary; project defaults alone
+do not make it scoped. A scoped case sees exactly the union of its discovered files,
 inherited declarations, defaults, containing test source and configuration, read-only, in
 a [Bubblewrap view](bubblewrap.md). Each actual parametrized item is a separate unit.
 
@@ -60,7 +65,8 @@ class TestParsing:
 project defaults, its containing test file and configuration. Module, class, function
 and parameter markers add together; a marker cannot remove inherited files or environment names. Any inherited
 `cache=False` disables caching. A module-level `bundles` field scopes all its cases, even
-functions with no individual marker, and keeps the module's import off the host.
+functions with no individual marker (relevant when `default_scoped = false`), and keeps
+the module's import off the host.
 
 Environment names compose in the same places. For example:
 
@@ -117,8 +123,9 @@ the same containing-file case inventory as discovery before running its selected
 ## Imported helpers with declarations
 
 An imported Python helper may contain its own supported literal Telescope markers.
-Declare the helper and its import-time dependencies explicitly, just as for an unmarked
-helper. For example, a helper can declare an input for its own tests:
+The [dependency graph](#dependency-graph) adds the helper module, its package
+initializers, and the Python modules they import; data files the helper reads remain
+explicit declarations. For example, a helper can declare an input for its own tests:
 
 ```python
 # helpers/support.py
@@ -133,15 +140,14 @@ def answer():
     return Path("data/answer.txt").read_text().strip()
 ```
 
-Its consumer declares the files that the consumer actually reads:
+Its consumer declares only the data file that the imported helper reads; `helpers/__init__.py`
+and `helpers/support.py` are discovered from the import:
 
 ```python
 # tests/test_consumer.py
 import pytest
 
-pytestmark = pytest.mark.telescope(
-    inputs=["helpers/__init__.py", "helpers/support.py", "data/answer.txt"]
-)
+pytestmark = pytest.mark.telescope(inputs=["data/answer.txt"])
 
 from helpers.support import answer
 
@@ -158,8 +164,8 @@ consumer case add to its scope and policy. A consumer that reads `HELPER_OPTION`
 or inherits it independently. A foreign helper marker cannot be attached to that case
 as another grant.
 
-Package initializers, nested helpers and resources read during import remain explicit
-dependencies. The controller does not follow imports to add them automatically. The
+Resources read during import remain explicit dependencies; imports that the static graph
+cannot resolve need [dependency-graph edges](#dependency-graph). The
 same [literal syntax](execution-contract.md#static-discovery-and-real-pytest-agreement)
 and [parse budget](execution-contract.md#static-parse-budget) apply to readable helpers,
 which `plan` checks as `run` does; computed, dynamically created and modified inherited
@@ -179,11 +185,11 @@ test_roots = ["tests"]
 env = ["FEATURE_VARIANT"]
 
 [tool.pytest_telescope.defaults]
-inputs = ["tests/conftest.py", "app/__init__.py"]
+inputs = ["tests/data/shared.json"]
 env = ["SHARED_FEATURE"]
 
 [tool.pytest_telescope.bundles.application]
-inputs = ["app/parser.py", "tests/helpers.py"]
+inputs = ["app/templates"]
 absent = ["app/local_override.json"]
 env = ["PARSER_FEATURE"]
 ```
@@ -195,9 +201,70 @@ env = ["PARSER_FEATURE"]
 | `defaults` | Shared `inputs`, `bundles`, `distributions`, `env`, `tools`, `absent`, and `cache` policy. Adds support to scoped cases without making unmarked cases scoped. |
 | `bundles.NAME` | Reusable `inputs`, nested `bundles`, `distributions`, `env`, `tools`, and `absent` lists. Cycles and unknown names are errors. |
 | `tools.NAME` | Exactly `format="frozen-tool-v1"` and a project-relative `manifest` JSON path. Registration alone does not scope a case. |
+| `dependency_graph` | Static Python import and fixture discovery, enabled by default. See [Dependency graph](#dependency-graph). |
 
-Containing test source and configuration are automatic inputs. Scoped cases explicitly
-declare application modules, package initializers, conftest files, helpers, and resources.
+Containing test source and configuration are automatic inputs. With the dependency graph
+enabled (the default), application modules, package initializers, `conftest.py` files,
+and imported helpers are discovered; scoped cases explicitly declare non-Python resources
+and anything the graph cannot resolve.
+
+## Dependency graph
+
+pytest-telescope parses project Python source with `ast`, without importing it, and adds
+to each scoped case every project file it reaches:
+
+- the test file's transitive imports, including ancestor package `__init__.py` files and
+  literal `importlib.import_module("pkg.mod")` and `__import__("pkg.mod")` calls;
+- applicable `conftest.py` files and the fixtures the test requests through parameters,
+  `@pytest.mark.usefixtures`, `autouse=True`, or literal `pytest_plugins`;
+- for each referenced function, class, or fixture, the definitions it in turn references,
+  so a lazy import inside an uncalled function is not included.
+
+Imports are resolved under `python_roots`; imports that resolve outside the project, such
+as installed packages, add nothing. Run
+`python -m pytest_telescope deps [target ...]` (each target `path/test.py` or
+`path/test.py::name`) to print the resolved inputs and why each was included. The
+[execution contract](execution-contract.md#cached-definition-dependency-graph) describes
+graph nodes, caching, and snapshots in detail.
+
+Declare manually what static analysis cannot see:
+
+| Dependency | Declaration |
+| --- | --- |
+| Data or other non-Python files read by the test, fixtures, or imported code | `inputs` or `bundles` on the marker, `defaults`, or a bundle; or an `edges` entry on the code that reads it |
+| Module names computed at runtime, or Python files run by a child process | `edges` from the calling definition to the target file or definition |
+| A test, class, or file that must run as ordinary pytest | `@pytest.mark.telescope(telescoped=False)` or an `overrides` entry with `telescoped = false` |
+
+```toml
+[tool.pytest_telescope.dependency_graph]
+enabled = true
+default_scoped = true
+python_roots = ["src", "."]
+cache_dir = ".pytest-telescope/dep_graph"
+
+[tool.pytest_telescope.dependency_graph.edges]
+"pkg/runner.py::spawn" = ["pkg/worker.py::main", "data/template.txt"]
+
+[tool.pytest_telescope.dependency_graph.overrides."tests/test_network.py"]
+telescoped = false
+
+[tool.pytest_telescope.dependency_graph.overrides."tests/test_render.py::test_page"]
+inputs = ["data/page.html"]
+```
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `enabled` | `true` | `false` disables static discovery; only cases with explicit scope fields are scoped, and they declare all their project files, including Python source. `telescoped=True` then requires explicit scope fields. |
+| `default_scoped` | `true` | Every test in a configured suite is scoped unless opted out. `false` keeps discovery for cases scoped by `telescoped=True` or explicit scope fields, and leaves the rest ordinary. |
+| `python_roots` | inferred | Project directories used to resolve absolute imports. Entries must be existing, non-symlinked, non-excluded project directories. When omitted: each suite's `pythonpath` entries, non-root suite roots, `src` if it exists, and `"."`. |
+| `include_conftest` | `true` | Include applicable `conftest.py` files and their closure. |
+| `cache` | `true` | `false` bypasses reading and writing the dependency-graph cache, as `--no-cache` does. |
+| `cache_dir` | `<cache_dir>/dep_graph` | Shared cache location, relative to the project root or absolute. `--dep-graph-cache-dir` and the `dep_graph_cache_dir` Python keyword take precedence. Cannot be the project root. |
+| `edges` | `{}` | Maps a source node (`path.py::<module>`, `path.py::name`, or `path.py::Class.method`) to direct targets: Python nodes or non-Python paths and globs. Every case that reaches the source inherits the targets and their closure. |
+| `overrides` | `{}` | Keyed by `path.py` or `path.py::name`. Accepts `telescoped`, `discover` (`false` disables discovery for the target), `inputs`, `edges`, `bundles`, `distributions`, `env`, `tools`, `absent`, and `cache`. `telescoped = false` cannot be combined with scope fields. |
+
+Discovered files remain subject to the
+[one-path rule](bubblewrap.md#one-path-for-every-file) like declared inputs.
 A configuration change invalidates all scoped cases; a bundle input change invalidates
 its consumers. Ordinary cases always run, so nothing invalidates them.
 

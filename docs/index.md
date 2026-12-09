@@ -87,6 +87,9 @@ there.
   existing project and cache one of its tests.
 - [Marker and project reference](specification.md): every marker field and
   `pyproject.toml` setting.
+- [Dependency graph](specification.md#dependency-graph): how Python imports and
+  `conftest.py` fixtures are discovered, and the `[tool.pytest_telescope.dependency_graph]`
+  settings.
 - [Use it in CI](#use-it-in-ci): keep saved results between CI jobs.
 - [Ordinary and Bubblewrap execution](bubblewrap.md): what a scoped test can see, and
   what makes a saved result reusable.
@@ -172,41 +175,54 @@ Choose a test whose result depends on local files and the installed Python envir
 Leave tests that depend on network services or changing external state ordinary. Check
 what the chosen test imports, what its fixtures read, and what runs during collection.
 
-For example, if an existing parser test imports your package and uses shared test helpers,
-add a bundle to `pyproject.toml`. A *bundle* is a named list of inputs that several tests
-can share:
+You do not list Python source. By default, the
+[dependency graph](specification.md#dependency-graph) statically parses project Python
+source (with `ast`, without importing it) and adds every file the test reaches: modules
+it imports transitively, including package `__init__.py` files, literal
+`importlib.import_module("pkg.mod")` and `__import__("pkg.mod")` calls, applicable
+`conftest.py` files, and the fixtures it requests through parameters,
+`@pytest.mark.usefixtures`, `autouse=True`, or literal `pytest_plugins`. Run
+`python -m pytest_telescope deps tests/unit/test_parser.py` to see the resolved files and
+why each one was included.
+
+Declare only what imports cannot reveal. If the test reads a data file, import pytest if
+the test module does not already import it and put this decorator directly above the
+existing test function, keeping its body and fixture arguments. It must be *literal*:
+written out in the source as `pytest.mark.telescope(...)` with plain lists of strings and
+booleans, not built from variables or helper functions, because pytest-telescope reads it
+without running your code:
+
+```python
+@pytest.mark.telescope(inputs=["tests/data/valid.json"])
+```
+
+Use the data file that your test actually reads. Paths are relative to the project root;
+a missing declared path is an error. When several tests share data files, a *bundle* in
+`pyproject.toml` names them once, and tests select it with `bundles=["parser"]`:
 
 ```toml
 [tool.pytest_telescope.bundles.parser]
-inputs = ["src/my_package", "tests/conftest.py", "tests/helpers.py"]
+inputs = ["tests/data/schema.json"]
 ```
 
-Replace these paths with files and directories in your checkout. Include applicable
-parent `conftest.py` files, imported test helpers and resources used by fixtures. Remove
-entries that do not exist: a missing declared path is an error. Starting with the package
-directory is convenient; you can narrow it to individual source files later.
+Manual declarations are still needed for:
 
-Import `pytest` if the test module does not already import it. Put this decorator
-directly above your existing test function, keeping its body and fixture arguments. It
-must be *literal*: written out in the source as `pytest.mark.telescope(...)` with plain
-lists of strings and booleans, not built from variables or helper functions, because
-pytest-telescope reads it without running your code:
+- non-Python files the test, its fixtures, or imported code read (`inputs`, `bundles`);
+- imports the static graph cannot resolve, such as module names computed at runtime, and
+  Python files run by a child process; attach them to the code that needs them with
+  [`[tool.pytest_telescope.dependency_graph.edges]`](specification.md#dependency-graph);
+- tests that must not be sandboxed, such as network tests: opt them out with
+  `@pytest.mark.telescope(telescoped=False)`.
 
-```python
-@pytest.mark.telescope(inputs=["tests/data/valid.json"], bundles=["parser"])
-```
-
-Use the data file that your test actually reads. Paths are relative to the project root.
-The containing test source and configuration are automatic inputs; application source,
-conftest files, helpers and data need declarations.
-
-This makes the test *scoped*: it sees a read-only copy of the declared project files at
-`/project`, plus the installed environment and system directories. Undeclared project
-files are absent. Writes belong in private scratch, for example through pytest's
-`tmp_path` fixture. Tests without an `inputs`, `bundles`, `distributions`, `env` or
-`tools` declaration remain ordinary, including other tests in the same file.
-(`distributions` selects [metadata of local packages](scoped-execution.md#static-project-metadata);
-most projects do not need it.)
+Every test in a configured suite is scoped by default: it sees a read-only copy of its
+resolved project files at `/project`, plus the installed environment and system
+directories. Other project files are absent. Writes belong in private scratch, for example
+through pytest's `tmp_path` fixture. To adopt pytest-telescope one test at a time instead,
+set `default_scoped = false` under `[tool.pytest_telescope.dependency_graph]`; then only
+tests with a `telescoped=True`, `inputs`, `bundles`, `distributions`, `env` or `tools`
+declaration are scoped. (`distributions` selects
+[metadata of local packages](scoped-execution.md#static-project-metadata); most projects
+do not need it.)
 
 ### 4. Run the test twice
 
@@ -240,8 +256,10 @@ reports:
 again. Parametrized tests have a result for each case, so their counts can be larger.
 
 If a scoped run fails to import a project module or read a fixture file, check the
-files listed by `plan` and add the missing dependency. Pytest fixtures still run normally,
-but their files must be declared.
+files listed by `plan` (or `deps`) and add the missing dependency: an `inputs` entry for a
+data file, or a [dependency-graph edge](specification.md#dependency-graph) for an import
+the static graph cannot resolve. Pytest fixtures still run normally; the Python files
+that define them are discovered, but data files they read must be declared.
 
 A run *refuses* when it cannot proceed safely: it stops with an explicit refusal result
 and never falls back to running scoped tests as ordinary pytest. When a refusal happens
@@ -264,18 +282,18 @@ reused.
 
 ### 5. Change an input and run again
 
-Make a normal change to one of the test's declared inputs and repeat the command. The
+Make a normal change to one of the test's resolved inputs and repeat the command. The
 case executes again; a passing result becomes reusable on the next unchanged run.
 
 | Change | Effect on scoped results |
 | --- | --- |
-| Declared source, helper or data file changes | The scoped cases that declare it execute again. |
+| Imported source, `conftest.py`, helper or declared data file changes | The scoped cases that reach or declare it execute again. |
 | Containing test file changes | Scoped cases in that file execute again. |
 | Project configuration changes | Scoped cases execute again. |
 | Installed distributions or interpreter change | Scoped cases execute again. |
-| File outside a case's declared inputs changes | It does not invalidate that case. |
+| File outside a case's resolved inputs changes | It does not invalidate that case. |
 
-Add declarations to more tests as you establish their dependencies. Use a module-level
+Add data-file declarations to more tests as you establish their dependencies. Use a module-level
 literal `pytestmark` when every test in a module should share a scope; use
 `pytest.param(..., marks=pytest.mark.telescope(...))` for parameter-specific inputs.
 A case's scope is the sum of the declarations on its own module, class, function and

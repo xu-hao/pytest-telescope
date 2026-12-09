@@ -191,8 +191,10 @@ Optional `cwd` sets the sessions' working directory independently and defaults t
 relative to the outer project. For example, `root = "packages/core"` with `cwd = "."`
 preserves an invocation from the workspace directory with a nested pytest root.
 Configuration supports pytest.ini, .pytest.ini, pyproject.toml,
-tox.ini and setup.cfg; unsupported configuration syntax refuses. Scoped cases must
-declare applicable conftest files and common collection support. A case's test source
+tox.ini and setup.cfg; unsupported configuration syntax refuses. Applicable `conftest.py`
+files and their imports are discovered by the
+[dependency graph](specification.md#dependency-graph); scoped cases declare other
+collection support, such as data files. A case's test source
 is automatic. Project and suite configuration files enter a scope as raw files only
 through explicit `inputs` or selected `distributions`. With no suites, the root suite
 remains the default.
