@@ -27,7 +27,7 @@ def test_red(): ...
 | `tools=["frontend"]` | Select registered frozen tool/runtime closures. Also makes the case scoped, including when empty. |
 | `absent=["app/local_override.json"]` | Assert explicit paths are absent in the source project; does not make a case scoped. |
 | `cache=False` | Never reuse or record success for this case; does not make a case scoped. |
-| `telescoped=False` / `telescoped=True` | Opt out to ordinary execution, or opt in when `default_scoped = false` or inside an opted-out scope. `telescoped=False` cannot be combined with scope fields in the same call. |
+| `telescoped=False` / `telescoped=True` | Opt out to ordinary execution, or opt in when `default_scoped = false` or inside an opted-out scope. `telescoped=False` cannot be combined with `inputs`, `bundles`, `distributions`, `env`, `tools` or `absent` (`cache` is allowed) in the same call. |
 
 There is no `git` field: frozen Git history is not supported.
 
@@ -261,7 +261,7 @@ inputs = ["data/page.html"]
 | `cache` | `true` | `false` bypasses reading and writing the dependency-graph cache, as `--no-cache` does. |
 | `cache_dir` | `<cache_dir>/dep_graph` | Shared cache location, relative to the project root or absolute. `--dep-graph-cache-dir` and the `dep_graph_cache_dir` Python keyword take precedence. Cannot be the project root. |
 | `edges` | `{}` | Maps a source node (`path.py::<module>`, `path.py::name`, or `path.py::Class.method`) to direct targets: Python nodes or non-Python paths and globs. Every case that reaches the source inherits the targets and their closure. |
-| `overrides` | `{}` | Keyed by `path.py` or `path.py::name`. Accepts `telescoped`, `discover` (`false` disables discovery for the target), `inputs`, `edges`, `bundles`, `distributions`, `env`, `tools`, `absent`, and `cache`. `telescoped = false` cannot be combined with scope fields. |
+| `overrides` | `{}` | Keyed by `path.py` or `path.py::name`. Accepts `telescoped`, `discover` (`false` disables discovery for the target), `inputs`, `edges`, `bundles`, `distributions`, `env`, `tools`, `absent`, and `cache`. `telescoped = false` cannot be combined with `inputs`, `bundles`, `distributions`, `env`, `tools` or `absent` (`cache` is allowed). |
 
 Discovered files remain subject to the
 [one-path rule](bubblewrap.md#one-path-for-every-file) like declared inputs.
@@ -417,8 +417,9 @@ defaults and bundles. Each `[tool.pytest_telescope.distributions.<alias>]` entry
 either `format = "pep621-static-v1"` (backend-free static metadata mounted at `/metadata`)
 or `format = "editable-v1"` (an isolated read-only virtual environment materialized inside
 Bubblewrap and mounted at `/env`, with `metadata = "<dir>/pyproject.toml"` and optional
-`build_inputs = [...]`). Neither format grants undeclared application source: declare
-package modules read at runtime through `inputs` as usual. Ordinary cases see the checkout
+`build_inputs = [...]`). Neither format grants application source by itself: modules the test
+imports come from the [dependency graph](#dependency-graph), while data files and modules
+the graph cannot resolve still need `inputs` or `dependency_graph.edges`. Ordinary cases see the checkout
 and installed environment as they are.
 
 The [metadata and suite guide](scoped-execution.md) covers static metadata, isolated

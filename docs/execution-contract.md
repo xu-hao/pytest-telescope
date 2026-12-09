@@ -44,7 +44,9 @@ def test_variant(value): ...
 
 Module/class/function/parameter declarations are additive. A literal `inputs`,
 `bundles`, `distributions`, `env` or `tools` field makes a case scoped, including an empty list,
-even when `default_scoped = false`. Its effective scope is the union of the files the
+even when `default_scoped = false`; an explicit `telescoped=False` on a deeper owner
+(class, function or parameter) or a per-definition `telescoped = false` override still
+takes priority over an outer scope field. Its effective scope is the union of the files the
 dependency graph discovers, those inherited declarations, project defaults, containing
 test source and configuration source. A policy-only `cache=False` marker or
 absence assertion does not make a case scoped. Any inherited `cache=False` disables

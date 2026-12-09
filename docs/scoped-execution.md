@@ -38,8 +38,13 @@ def test_entry_point():
 `distributions` is additive in markers, defaults, and bundles. Like `inputs` and
 `bundles`, a literal marker field makes a case scoped, including an empty list. A scoped
 case receives only its effective distribution names, their metadata source and declared
-build inputs. Declare application source separately in `inputs` if the test imports
-the package. Ordinary cases receive no generated metadata.
+build inputs. Modules the test imports come from the
+[dependency graph](specification.md#dependency-graph) when they lie under
+`python_roots`; `inputs` is for data files and modules the graph cannot resolve. Here
+`addon.py` is loaded through an entry point rather than an import statement, and
+`packages/core` is not a default Python root, so both modules are declared explicitly;
+alternatively, add `packages/core` and `packages/addon` to `python_roots` and use
+`dependency_graph.edges` for the entry-point target. Ordinary cases receive no generated metadata.
 
 Version 1 supports static `[project]` name, version, description, requires-python,
 dependencies, optional-dependencies, scripts, gui-scripts and entry-points. All fields
