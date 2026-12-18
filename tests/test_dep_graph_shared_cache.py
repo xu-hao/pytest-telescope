@@ -61,7 +61,7 @@ def _mp_worker(
         else:
             for _ in range(3):
                 planned = plan.make_plan(proj, dep_graph_cache_dir=dg)
-                queue.put(("ok", sorted(planned["dependency_graph"]["files"]["tests/test_app.py"])))
+                queue.put(("ok", plan.resolved_inputs(planned, "tests/test_app.py")))
     except BaseException as exc:
         queue.put(("err", repr(exc)))
 
@@ -216,7 +216,7 @@ def test_sq():
     # `plan` on empty dep_graph_cache_dir is strictly read-only.
     assert controller.main(["plan", "--dep-graph-cache-dir", str(dg)]) == 0
     plan_cold = json.loads(capsys.readouterr().out)
-    assert "pkg/math_ops.py" in plan_cold["dependency_graph"]["files"]["tests/test_cli.py"]
+    assert "pkg/math_ops.py" in plan.resolved_inputs(plan_cold, "tests/test_cli.py")
     assert not dg.exists()
 
     # `deps` warms `dg` without writing into `c1`.

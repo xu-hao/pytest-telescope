@@ -223,7 +223,9 @@ to each scoped case every project file it reaches:
 Imports are resolved under `python_roots`; imports that resolve outside the project, such
 as installed packages, add nothing. Run
 `python -m pytest_telescope deps [target ...]` (each target `path/test.py` or
-`path/test.py::name`) to print the resolved inputs and why each was included. The
+`path/test.py::name`) to print the resolved inputs and why each was included, and
+`python -m pytest_telescope plan` to list the inputs of every test file
+([format](#inputs-in-the-static-plan)). The
 [execution contract](execution-contract.md#cached-definition-dependency-graph) describes
 graph nodes, caching, and snapshots in detail.
 
@@ -303,6 +305,41 @@ scope an ordinary case. List any import, parametrization and collection dependen
 every consumer's shared declarations. The scoped discovery union is never an execution
 environment. No raw values are recorded in summaries, worker requests, cache records or
 normal diagnostic logs. Ordinary sessions retain the inherited environment.
+
+### Inputs in the static plan
+
+`python -m pytest_telescope plan` lists the inputs of every test file under
+`dependency_graph.file_inputs`, without importing project code. Test files that read the
+same files would each repeat one long list, so a set of paths that several test files read
+in common is stored once in `dependency_graph.shared_inputs`, and each test file names the
+sets it reads. This excerpt of a plan for a larger project shortens the shared set to three
+paths:
+
+```text
+"dependency_graph": {
+  "file_inputs": {
+    "tests/test_export.py": {"paths": ["tests/test_export.py"], "shared": ["7f24687c909f312a"]},
+    "tests/test_parse.py": {"paths": ["tests/test_parse.py"], "shared": ["7f24687c909f312a"]},
+    "tests/test_render.py": {
+      "paths": ["pkg/render.py", "tests/test_render.py"],
+      "shared": ["7f24687c909f312a"]
+    }
+  },
+  "shared_inputs": {
+    "7f24687c909f312a": ["pkg/__init__.py", "pkg/core.py", "tests/conftest.py"]
+  }
+}
+```
+
+A test file's inputs are its `paths` together with the paths of every shared set it names.
+A shared set's id is derived from its contents, so a set that does not change keeps its id
+from one plan to the next. Because each shared set is stored once, test files that read the
+same large set of files add only a short reference each. A set is shared only when that
+saves at least 1 KiB; otherwise each test file lists the paths itself, so a small project's
+plan lists every test file's inputs directly. From Python,
+`pytest_telescope.plan.resolved_inputs(plan, "tests/test_parse.py")` returns the sorted
+inputs of one test file from the dictionary `make_plan` returns or from the parsed output
+of `plan`.
 
 ## Frozen tools
 

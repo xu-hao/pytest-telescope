@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+### Breaking changes
+
+- **The static plan stores each set of inputs that several test files share once.**
+  `dependency_graph.files` in the output of `python -m pytest_telescope plan`,
+  `pytest --telescope-plan` and `plan.make_plan` repeated each test file's complete input list,
+  so a plan grew with the number of test files times the size of the dependencies they share.
+  The plan now lists each test file under `dependency_graph.file_inputs` as
+  `{"paths": [...], "shared": [...]}` and stores each set of paths that several test files
+  read in common once under `dependency_graph.shared_inputs`, keyed by an id derived from its
+  contents. A test file's inputs are its `paths` plus the paths of every shared set it names,
+  and `pytest_telescope.plan.resolved_inputs(plan, filename)` returns them as the sorted list
+  that `files[filename]` held. Code that read `dependency_graph["files"]` now fails with a
+  `KeyError` and must read `file_inputs` or call `resolved_inputs`. A small project's plan
+  still lists each test file's inputs directly, under `paths`. The inputs of every test file are
+  unchanged, so cache identities and existing caches are unchanged. On a synthetic project of 300
+  test modules in four groups, each group importing the same 1,200 modules, the plan shrinks from
+  about 9.9 MB to about 0.33 MB.
+
 ## 0.3.3
 
 ### Fixes

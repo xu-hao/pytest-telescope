@@ -11,7 +11,7 @@ execution](bubblewrap.md). The [result reference](result-schema.md) defines ever
 
 ```python
 from pytest_telescope.controller import run, error_result
-from pytest_telescope.plan import make_plan
+from pytest_telescope.plan import make_plan, resolved_inputs
 
 run(root, *, force=False, no_cache=False, explain=False, cache_dir=None,
     dep_graph_cache_dir=None, timeout=60, arguments=(), workers=None, suites=None,
@@ -19,6 +19,7 @@ run(root, *, force=False, no_cache=False, explain=False, cache_dir=None,
     collect_only=False, result_store=None, rootfs=None, rootfs_python=None)
 make_plan(root, *, suites=None, structural_files=None, cache_dir=None,
     dep_graph_cache_dir=None)
+resolved_inputs(plan, filename)
 error_result(error, *, fixture_guard=None)
 ```
 
@@ -60,6 +61,11 @@ error_result(error, *, fixture_guard=None)
   (for example `"/opt/venv/bin/python"`); `None` uses
   `[tool.pytest_telescope.execution] rootfs_python`. An unpacked `rootfs` other than `/`
   requires `rootfs_python`, and `rootfs_python` requires `rootfs`.
+- `make_plan` returns the static plan without importing project code.
+  `resolved_inputs(plan, filename)` returns the sorted project files that a test file's
+  scoped cases can read, from the plan's `dependency_graph` (see the
+  [plan format](specification.md#inputs-in-the-static-plan)). It raises `KeyError` for a
+  test file the plan does not list and for a plan without a dependency graph.
 - `run` raises `DeclarationError` for invalid declarations and `UnsupportedCapability`
   (a `DeclarationError` subclass with a `capability` attribute) for refusals.
   After a session has started, these typed exceptions can retain immutable, versioned
