@@ -232,13 +232,12 @@ def test_outer_pool_cleanup_failure_publishes_no_new_inventory_or_case(
 
 
 def test_summary_output_budget_rejects_before_partial_json(monkeypatch, capsys):
-    from pytest_telescope import controller, model
-
-    monkeypatch.setattr(model, "MAX_OUTPUT_BYTES", 1024)
-    monkeypatch.setattr(controller, "run", lambda *args, **kwargs: {"units": []})
+    monkeypatch.setattr(controller, "execute", lambda *args, **kwargs: ({"units": []}, 1024))
     assert controller.main(["run"]) == 0
     assert json.loads(capsys.readouterr().out) == {"units": []}
-    monkeypatch.setattr(controller, "run", lambda *args, **kwargs: {"units": ["a" * 1024] * 3})
+    monkeypatch.setattr(
+        controller, "execute", lambda *args, **kwargs: ({"units": ["a" * 1024] * 3}, 1024)
+    )
     assert controller.main(["run"]) == 3
     output = json.loads(capsys.readouterr().out)
     assert output["status"] == "infrastructure_error"

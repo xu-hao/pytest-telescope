@@ -24,6 +24,7 @@ from pathlib import Path
 from . import sandbox
 from .frozen_registry import FrozenRegistry
 from .model import (
+    DEFAULT_OUTPUT_BYTES,
     DeclarationError,
     InfrastructureError,
     UnsupportedCapability,
@@ -783,7 +784,12 @@ def _guard_conditions(fixture_guard, condition_checks):
     return condition_checks
 
 
-def run(
+def run(root, **options):
+    """Run the selected cases; the structured result, not yet rendered."""
+    return execute(root, **options)[0]
+
+
+def execute(
     root,
     *,
     force=False,
@@ -1061,7 +1067,6 @@ def run(
 
     def retain_refusal(error):
         if progress["setup"] is not None:
-            from . import model
             from .accounting import FIELDS, RefusalAccounting
 
             observed = summary()
@@ -1074,7 +1079,7 @@ def run(
                 accounting = RefusalAccounting(
                     {name: observed[name] for name in fields},
                     metadata=metadata,
-                    maximum=model.MAX_OUTPUT_BYTES,
+                    maximum=manifest.max_output_bytes,
                 )
                 error.attach_accounting(accounting)
             except (ValueError, TypeError, KeyError, OverflowError, RecursionError) as exc:
@@ -1219,7 +1224,7 @@ def run(
                 if requested_selectors - seen_aliases - seen_files:
                     raise DeclarationError("selector does not identify a collected case")
                 progress["grouping_complete"] = not collect_only
-            return summary()
+            return summary(), manifest.max_output_bytes
         except DeclarationError as error:
             retain_refusal(error)
             raise
@@ -1248,7 +1253,7 @@ def run(
                     raise
     except InfrastructureError as exc:
         stop("infrastructure_error", str(exc))
-        return summary()
+        return summary(), manifest.max_output_bytes
     sandbox_report["identity"] = box.identity
     common = {
         "schema": SCHEMA,
@@ -1432,7 +1437,7 @@ def run(
                             if attempt == 1 or isinstance(exc, sandbox.CleanupError):
                                 row["outcome"] = "infrastructure_error"
                                 stop("infrastructure_error", str(exc))
-                                return summary()
+                                return summary(), manifest.max_output_bytes
                     row["skips"] = [
                         {**skip, "phase": "collect"} for skip in collected["collection_skips"]
                     ]
@@ -1443,7 +1448,7 @@ def run(
                     if collected["exit_code"] not in (0, 5):
                         row.update(outcome="failed", worker_seconds=collected["worker_seconds"])
                         stop("failed", "sandboxed collection failed", collected["failures"])
-                        return summary()
+                        return summary(), manifest.max_output_bytes
                     if not inventory_matches_manifest(collected, manifest) or not all(
                         scoped_item(manifest, item) for item in collected["items"]
                     ):
@@ -1474,7 +1479,7 @@ def run(
                         seen_aliases.update(item["aliases"])
                         scoped.append((suite, item, collected["items"]))
                 if not ordinary_sessions(scoped):
-                    return summary()
+                    return summary(), manifest.max_output_bytes
                 if requested_selectors - seen_aliases - seen_files:
                     raise DeclarationError("selector does not identify a collected case")
 
@@ -1768,7 +1773,7 @@ def run(
                     pending.publish_on_exit = True
                     progress["published"] = True
                     collected_clean = True
-                    return summary()
+                    return summary(), manifest.max_output_bytes
                 jobs = []
                 for candidate in candidates:
                     candidate["group_index"] = len(groups)
@@ -2134,7 +2139,7 @@ def run(
                         thread.join()
                 # Only drained workers can establish which records were not started.
                 remote.skip_unstarted_uploads(len(fresh))
-    return summary()
+    return summary(), manifest.max_output_bytes
 
 
 def split_arguments(arguments):
@@ -2196,6 +2201,13 @@ def error_result(error, *, fixture_guard=None):
     return result
 
 
+def refusal_text(error, *, fixture_guard=None):
+    """A refusal's JSON text, bounded by the configured limit its retained accounting fits."""
+    accounting = error.accounting if isinstance(error, DeclarationError) else None
+    maximum = DEFAULT_OUTPUT_BYTES if accounting is None else accounting.maximum
+    return render_json(error_result(error, fixture_guard=fixture_guard), maximum)
+
+
 def main(argv=None):
     class Parser(argparse.ArgumentParser):
         def error(self, message):
@@ -2240,9 +2252,12 @@ def main(argv=None):
         if options.command == "run":
             guard_context = options.fixture_guard
         if options.command == "plan":
-            from .plan import make_plan
+            from .plan import build_plan, render_plan
 
-            result = make_plan(Path.cwd(), dep_graph_cache_dir=options.dep_graph_cache_dir)
+            result, maximum = build_plan(
+                Path.cwd(), dep_graph_cache_dir=options.dep_graph_cache_dir
+            )
+            text = render_plan(result, maximum)
         elif options.command == "deps":
             root_path = Path.cwd().resolve()
             state = (
@@ -2277,11 +2292,12 @@ def main(argv=None):
                 }
             finally:
                 manifest.dep_graph.close_readers()
+            text = render_json(result, manifest.max_output_bytes)
         else:
             arguments = (
                 options.arguments[1:] if options.arguments[:1] == ["--"] else options.arguments
             )
-            result = run(
+            result, maximum = execute(
                 Path.cwd(),
                 force=options.force,
                 no_cache=options.no_cache,
@@ -2299,7 +2315,8 @@ def main(argv=None):
                 rootfs=options.rootfs,
                 rootfs_python=options.rootfs_python,
             )
-        print(render_json(result))
+            text = render_json(result, maximum)
+        print(text)
         if result.get("status") == "infrastructure_error":
             return 3
         return (
@@ -2311,26 +2328,20 @@ def main(argv=None):
         )
     except KeyboardInterrupt:
         print(
-            render_json(
-                error_result(
-                    InfrastructureError("invocation interrupted"), fixture_guard=guard_context
-                )
-            )
+            refusal_text(InfrastructureError("invocation interrupted"), fixture_guard=guard_context)
         )
         return 3
     except DeclarationError as exc:
-        print(render_json(error_result(exc, fixture_guard=guard_context)))
+        print(refusal_text(exc, fixture_guard=guard_context))
         return 4
     except InfrastructureError as exc:
-        print(render_json(error_result(exc, fixture_guard=guard_context)))
+        print(refusal_text(exc, fixture_guard=guard_context))
         return 3
     except (OSError, RecursionError, MemoryError):
         print(
-            render_json(
-                error_result(
-                    InfrastructureError("bounded project storage or parsing operation failed"),
-                    fixture_guard=guard_context,
-                )
+            refusal_text(
+                InfrastructureError("bounded project storage or parsing operation failed"),
+                fixture_guard=guard_context,
             )
         )
         return 3

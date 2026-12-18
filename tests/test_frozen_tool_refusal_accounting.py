@@ -6,7 +6,7 @@ import pytest
 from frozen_tool_fixtures import cache_bytes
 from test_frozen_tool_review_controller import mixed_project
 
-from pytest_telescope import controller, model, tool_capture
+from pytest_telescope import controller, tool_capture
 from pytest_telescope.model import DeclarationError, UnsupportedCapability
 
 FIELDS = {
@@ -128,7 +128,12 @@ def test_partial_planning_retains_every_known_unstarted_case(tmp_path, monkeypat
 
 def test_bounded_unavailable_keeps_late_session_and_inventory(tmp_path, monkeypatch, capsys):
     project, counter, requests = deferred_project(tmp_path, monkeypatch)
-    monkeypatch.setattr(model, "MAX_OUTPUT_BYTES", 2048)
+    pyproject = project.root / "pyproject.toml"
+    pyproject.write_text(
+        pyproject.read_text().replace(
+            "[tool.pytest_telescope]\n", "[tool.pytest_telescope]\nmax_output_bytes = 2048\n", 1
+        )
+    )
     monkeypatch.chdir(project.root)
     assert controller.main(["run", "--timeout", "20", "--explain"]) == 4
     output = capsys.readouterr()

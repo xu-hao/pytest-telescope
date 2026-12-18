@@ -4,8 +4,7 @@ import os
 
 import pytest
 
-from pytest_telescope.model import render_json
-from pytest_telescope.plan import PlanError, make_plan
+from pytest_telescope.plan import PlanError, build_plan, render_plan
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
@@ -49,8 +48,8 @@ def pytest_load_initial_conftests(early_config: pytest.Config) -> None:
         raise SystemExit(main(["run", "--", *forwarded]))
     if options.telescope_plan:
         try:
-            plan = make_plan(early_config.invocation_params.dir)
+            text = render_plan(*build_plan(early_config.invocation_params.dir))
         except PlanError as exc:
             raise pytest.UsageError(f"pytest-telescope: {exc}") from exc
-        print(render_json(plan))
+        print(text)
         raise SystemExit(0)

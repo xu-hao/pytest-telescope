@@ -6,6 +6,7 @@ import math
 import re
 from dataclasses import dataclass
 
+from .model import MAX_CONFIGURED_OUTPUT_BYTES
 from .result import _digest, _member, _path, _reason, _text
 
 FIELDS = frozenset(
@@ -475,9 +476,10 @@ class RefusalAccounting:
     inventory_complete: bool
     inventory_digest: str | None
     _guard_encoded: bytes | None
+    maximum: int
 
     def __init__(self, observations, *, metadata, maximum):
-        require(type(maximum) is int and 0 < maximum <= 64 * 1024 * 1024)
+        require(type(maximum) is int and 0 < maximum <= MAX_CONFIGURED_OUTPUT_BYTES)
         guarded = type(metadata) is dict and metadata.get("schema") == 5
         record(observations, FIELDS | ({"fixture_guard"} if guarded else set()))
         require(type(observations["inventory_complete"]) is bool)
@@ -529,6 +531,7 @@ class RefusalAccounting:
         object.__setattr__(self, "_encoded", encoded(payload, maximum))
         object.__setattr__(self, "inventory_complete", complete)
         object.__setattr__(self, "inventory_digest", identity)
+        object.__setattr__(self, "maximum", maximum)
         object.__setattr__(
             self, "_guard_encoded", encoded(envelope["fixture_guard"], maximum) if guarded else None
         )
