@@ -223,7 +223,9 @@ to each scoped case every project file it reaches:
 Imports are resolved under `python_roots`; imports that resolve outside the project, such
 as installed packages, add nothing. Run
 `python -m pytest_telescope deps [target ...]` (each target `path/test.py` or
-`path/test.py::name`) to print the resolved inputs and why each was included. The
+`path/test.py::name`) to print the resolved inputs and why each was included, and
+`python -m pytest_telescope plan` to list the inputs of every test file
+([format](#inputs-in-the-static-plan)). The
 [execution contract](execution-contract.md#cached-definition-dependency-graph) describes
 graph nodes, caching, and snapshots in detail.
 
@@ -303,6 +305,53 @@ scope an ordinary case. List any import, parametrization and collection dependen
 every consumer's shared declarations. The scoped discovery union is never an execution
 environment. No raw values are recorded in summaries, worker requests, cache records or
 normal diagnostic logs. Ordinary sessions retain the inherited environment.
+
+### Inputs in the static plan
+
+`python -m pytest_telescope plan` lists the project files that each test file's scoped cases
+can read, without importing project code. `dependency_graph.file_inputs` maps every test file
+to a sorted list of paths. Test files that read many of the same files would each repeat
+them, so a set of paths that several test files read in common is stored once in
+`dependency_graph.shared_inputs`, under an id derived from its contents.
+`dependency_graph.file_shared` maps each test file that reads such sets to their ids, and that
+test file's `file_inputs` list holds only the paths it reads on its own.
+
+This excerpt of a real plan for three test files is abbreviated: `...` stands for the rest of
+the shared set, and the printed plan puts every path on its own line.
+
+```text
+"dependency_graph": {
+  "file_inputs": {
+    "tests/test_export.py": ["tests/test_export.py"],
+    "tests/test_parse.py": ["tests/test_parse.py"],
+    "tests/test_render.py": ["pkg/render.py", "tests/test_render.py"]
+  },
+  "file_shared": {
+    "tests/test_export.py": ["4ac45f17c835232c"],
+    "tests/test_parse.py": ["4ac45f17c835232c"],
+    "tests/test_render.py": ["4ac45f17c835232c"]
+  },
+  "shared_inputs": {
+    "4ac45f17c835232c": ["pkg/__init__.py", "pkg/core.py", "pkg/parts/__init__.py", ..., "tests/conftest.py"]
+  }
+}
+```
+
+A test file's inputs are its `file_inputs` list together with the paths of every set that
+`file_shared` names for it. A set's id is 16 hexadecimal digits derived from its sorted paths,
+so a set that does not change keeps its id from one plan to the next. If two different sets
+ever had the same id, the plan is refused as an infrastructure failure (exit status 3)
+instead of merging them.
+
+A set is shared only when that makes the plan at least 1 KiB shorter, counting the id and
+the `file_shared` entry that each test file reading it adds. A real shared set therefore
+holds dozens of paths or more (the one above holds 44), and sharing never makes a plan longer.
+When test files share too little for that, the plan has neither `file_shared` nor
+`shared_inputs`, and `file_inputs` lists every test file's inputs in full.
+
+From Python, `pytest_telescope.plan.resolved_inputs(plan, "tests/test_parse.py")` returns the
+sorted inputs of one test file from the dictionary `make_plan` returns or from the parsed
+output of `plan`.
 
 ## Frozen tools
 

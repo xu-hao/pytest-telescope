@@ -7,7 +7,7 @@ import pytest
 
 from pytest_telescope import controller, model
 from pytest_telescope.model import DeclarationError
-from pytest_telescope.plan import make_plan
+from pytest_telescope.plan import make_plan, resolved_inputs
 
 
 def _write(root: Path, rel: str, text: str) -> Path:
@@ -681,7 +681,7 @@ def test_foo():
     )
     preview = make_plan(tmp_path)
     assert preview["dependency_graph"]["enabled"] is True
-    assert "pkg/a.py" in preview["dependency_graph"]["files"]["tests/test_a.py"]
+    assert "pkg/a.py" in resolved_inputs(preview, "tests/test_a.py")
     assert preview["suites"][0]["scoped_files"] == ["tests/test_a.py"]
 
     monkeypatch.chdir(tmp_path)

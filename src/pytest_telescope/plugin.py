@@ -1,9 +1,11 @@
 """Optional pytest adapter; the dedicated CLI avoids host plugin startup."""
 
 import os
+import sys
 
 import pytest
 
+from pytest_telescope.model import InfrastructureError
 from pytest_telescope.plan import PlanError, build_plan, render_plan
 
 
@@ -51,5 +53,9 @@ def pytest_load_initial_conftests(early_config: pytest.Config) -> None:
             text = render_plan(*build_plan(early_config.invocation_params.dir))
         except PlanError as exc:
             raise pytest.UsageError(f"pytest-telescope: {exc}") from exc
+        except InfrastructureError as exc:
+            # The CLI reports this as an infrastructure failure, exit status 3.
+            print(f"ERROR: pytest-telescope: {exc}", file=sys.stderr)
+            raise SystemExit(3) from exc
         print(text)
         raise SystemExit(0)

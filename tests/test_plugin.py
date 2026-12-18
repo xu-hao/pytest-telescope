@@ -181,7 +181,7 @@ def test_plan_is_sorted_complete_and_does_not_import(project):
             "python_roots": ["."],
             "include_conftest": True,
             "cache": True,
-            "files": {
+            "file_inputs": {
                 "test_another.py": ["conftest.py", "test_another.py"],
                 "test_subject.py": ["conftest.py", "test_subject.py"],
             },

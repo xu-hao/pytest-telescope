@@ -256,10 +256,12 @@ reports:
 again. Parametrized tests have a result for each case, so their counts can be larger.
 
 If a scoped run fails to import a project module or read a fixture file, check the
-files listed by `plan` (or `deps`) and add the missing dependency: an `inputs` entry for a
-data file, or a [dependency-graph edge](specification.md#dependency-graph) for an import
-the static graph cannot resolve. Pytest fixtures still run normally; the Python files
-that define them are discovered, but data files they read must be declared.
+files listed by `plan` (a test file's `file_inputs` list plus the
+[shared sets](specification.md#inputs-in-the-static-plan) that `file_shared` names for it) or
+by `deps`, and add the missing dependency: an `inputs` entry for a data file, or a
+[dependency-graph edge](specification.md#dependency-graph) for an import the static graph
+cannot resolve. Pytest fixtures still run normally; the Python files that define them are
+discovered, but data files they read must be declared.
 
 A run *refuses* when it cannot proceed safely: it stops with an explicit refusal result
 and never falls back to running scoped tests as ordinary pytest. When a refusal happens
