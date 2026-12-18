@@ -467,7 +467,8 @@ case/phase/outcome totals reconcile with observed units; group members and suite
 references identify known rows. Incomplete planning cannot invent a group or a pass.
 
 The complete refusal, including its diagnostic metadata and accounting wrapper, must
-fit the existing 64 MiB output budget. Encoding is bounded incrementally. If complete
+fit the configured structured output limit (`max_output_bytes`, 256 MiB by default; see
+the [execution contract](execution-contract.md#structured-output-limit)). Encoding is bounded incrementally. If complete
 observations exceed an encoding or cardinality bound, emit the exact `unavailable`
 variant above, without truncated observations, fabricated zero counts or silent omission
 of the known late session. Reserve the actual refusal metadata before accepting an

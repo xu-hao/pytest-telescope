@@ -31,7 +31,7 @@ def test_cli_refusals_have_versioned_incomplete_inventory(
     def refused(*args, **kwargs):
         raise error
 
-    monkeypatch.setattr(controller, "run", refused)
+    monkeypatch.setattr(controller, "execute", refused)
     assert controller.main(["run"]) == exit_code
     output = json.loads(capsys.readouterr().out)
     assert output["schema"] == 4

@@ -47,19 +47,24 @@ class InfrastructureError(RuntimeError):
     pass
 
 
-MAX_OUTPUT_BYTES = 64 * 1024 * 1024
+# Every structured result (plan, run result, refusal) is bounded by one configured limit.
+DEFAULT_OUTPUT_BYTES = 256 * 1024 * 1024
+MAX_CONFIGURED_OUTPUT_BYTES = 2 * 1024 * 1024 * 1024
 MAX_INPUT_PATHS = 100_000
 SCOPE_FIELDS = frozenset({"inputs", "bundles", "distributions", "env", "tools"})
 
 
-def render_json(value):
+def render_json(value, maximum):
     """Encode bounded public output completely before writing any bytes."""
     output = io.StringIO()
     size = 0
     for chunk in json.JSONEncoder(sort_keys=True, indent=2, allow_nan=False).iterencode(value):
         size += len(chunk.encode("utf-8"))
-        if size > MAX_OUTPUT_BYTES:
-            raise InfrastructureError("structured result exceeds the 64 MiB output limit")
+        if size > maximum:
+            raise InfrastructureError(
+                f"structured result exceeds the {maximum}-byte output limit; "
+                "raise max_output_bytes in [tool.pytest_telescope]"
+            )
         output.write(chunk)
     return output.getvalue()
 
@@ -99,6 +104,7 @@ class Manifest:
     # Each Python import origin of the pool that has a source, mapped to its file's scan.
     scans: dict = field(default_factory=dict)
     dep_graph: object = None
+    max_output_bytes: int = DEFAULT_OUTPUT_BYTES
 
     def item_scope_key(self, item):
         if self.dep_graph is None:
@@ -711,6 +717,7 @@ def load(
             "execution",
             "tools",
             "max_visits",
+            "max_output_bytes",
             "dependency_graph",
         },
     )
@@ -726,6 +733,14 @@ def load(
     max_visits = spec.get("max_visits", MAX_VISITS)
     if type(max_visits) is not int or not 1 <= max_visits <= MAX_CONFIGURED_VISITS:
         raise DeclarationError("max_visits must be an integer from 1 to 100000000")
+    max_output_bytes = spec.get("max_output_bytes", DEFAULT_OUTPUT_BYTES)
+    if (
+        type(max_output_bytes) is not int
+        or not 1 <= max_output_bytes <= MAX_CONFIGURED_OUTPUT_BYTES
+    ):
+        raise DeclarationError(
+            f"max_output_bytes must be an integer from 1 to {MAX_CONFIGURED_OUTPUT_BYTES}"
+        )
     tool_definitions = tool_context.registrations(spec.get("tools", {}))
     tool_links = {}
     bundles = mapping(spec.get("bundles", {}), "bundles")
@@ -1162,6 +1177,7 @@ def load(
         tools,
         scans,
         dep_graph=graph,
+        max_output_bytes=max_output_bytes,
     )
 
 

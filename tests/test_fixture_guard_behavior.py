@@ -240,7 +240,7 @@ def test_cli_outer_exception_with_guard_reports_unknown_phase(monkeypatch, capsy
     def interrupted(*args, **kwargs):
         raise error
 
-    monkeypatch.setattr(controller, "run", interrupted)
+    monkeypatch.setattr(controller, "execute", interrupted)
     assert controller.main(["run", "--fixture-guard", "available-v1"]) == 3
     result = json.loads(capsys.readouterr().out)
     assert result["schema"] == 5 and result["status"] == "infrastructure_error"
