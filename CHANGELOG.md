@@ -16,9 +16,9 @@
   that `files[filename]` held. Code that read `dependency_graph["files"]` now fails with a
   `KeyError` and must read `file_inputs` or call `resolved_inputs`. A small project's plan
   still lists each test file's inputs directly, under `paths`. The inputs of every test file are
-  unchanged, so cache identities and existing caches are unchanged. On a synthetic project of 300
-  test modules in four groups, each group importing the same 1,200 modules, the plan shrinks from
-  about 9.9 MB to about 0.33 MB.
+  unchanged, and cache keys are computed from them rather than from the plan, so the new form
+  changes no cache key. On a synthetic project of 300 test modules in four groups, each group
+  importing the same 1,200 modules, the plan shrinks from about 9.9 MB to about 0.33 MB.
 
 ### Features
 
