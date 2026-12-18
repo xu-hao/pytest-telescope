@@ -20,6 +20,16 @@
   test modules in four groups, each group importing the same 1,200 modules, the plan shrinks from
   about 9.9 MB to about 0.33 MB.
 
+### Features
+
+- **Configurable structured output limit.** Every structured result (the static plan,
+  run results and refusal accounting) is now bounded by `max_output_bytes` in
+  `[tool.pytest_telescope]`, an integer from 1 to 2 GiB. The default rises from 64 MiB to
+  256 MiB, so a large suite's static plan no longer reaches the limit. Invalid values are
+  refused when the configuration loads, and an over-limit result names the configured
+  limit and the setting. The Python API's `model.render_json` now takes the limit as an
+  argument, and `model.MAX_OUTPUT_BYTES` is replaced by `model.DEFAULT_OUTPUT_BYTES`.
+
 ## 0.3.3
 
 ### Fixes

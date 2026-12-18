@@ -75,6 +75,29 @@ def resolved_inputs(plan, filename):
 def make_plan(
     root, *, suites=None, structural_files=None, cache_dir=None, dep_graph_cache_dir=None
 ):
+    result, maximum = build_plan(
+        root,
+        suites=suites,
+        structural_files=structural_files,
+        cache_dir=cache_dir,
+        dep_graph_cache_dir=dep_graph_cache_dir,
+    )
+    render_plan(result, maximum)
+    return result
+
+
+def render_plan(result, maximum):
+    """The plan's complete JSON text, refused when it exceeds the configured output limit."""
+    try:
+        return render_json(result, maximum)
+    except InfrastructureError as exc:
+        raise DeclarationError(str(exc)) from exc
+
+
+def build_plan(
+    root, *, suites=None, structural_files=None, cache_dir=None, dep_graph_cache_dir=None
+):
+    """The static plan and the project's configured output limit, not yet rendered."""
     manifest = load(
         root,
         cache_dir=cache_dir,
@@ -154,11 +177,7 @@ def make_plan(
                 for row in manifest.registry
             ],
         }
-        try:
-            render_json(result)
-        except InfrastructureError as exc:
-            raise DeclarationError(str(exc)) from exc
-        return result
+        return result, manifest.max_output_bytes
     finally:
         if manifest.dep_graph is not None:
             manifest.dep_graph.close_readers()

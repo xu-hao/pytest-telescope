@@ -388,7 +388,7 @@ Each distinct pattern or path is expanded once per invocation across declaration
 Distinct globs sharing an anchor reuse its scanned subtree, but each pattern still
 charges its candidate evaluations to the discovery budget.
 
-Bounded defaults: 100,000 actual cases; 100,000 declared paths; 200,000 visited entries while expanding declared directories and globs; 64 MiB per source file; 2 GiB total frozen project bytes; 4,096 bytes per node ID/path; 64 path components; 64 MiB inventory/result-summary encoding; 1 MiB individual case execution response; 64 MiB batch execution response/cache record; 4,096 selected members per batch. An oversized group refuses the entire plan before fresh group execution instead of splitting silently. Static parsing accepts at most 4 MiB, 200,000 AST nodes and depth 128 per Python source file, and in total 2 GiB of Python source, 268,435,456 (2^28) AST nodes and 100,000 literal marker calls, as described [below](#static-parse-budget). Bounded traversal counts nodes without first constructing an unbounded list; parser-depth and allocation failures become declaration errors. Reusable bundle count/depth limits remain separate from case cardinality.
+Bounded defaults: 100,000 actual cases; 100,000 declared paths; 200,000 visited entries while expanding declared directories and globs; 64 MiB per source file; 2 GiB total frozen project bytes; 4,096 bytes per node ID/path; 64 path components; 64 MiB inventory encoding; 256 MiB structured output (static plan, run result or refusal), configurable with [`max_output_bytes`](#structured-output-limit); 1 MiB individual case execution response; 64 MiB batch execution response/cache record; 4,096 selected members per batch. An oversized group refuses the entire plan before fresh group execution instead of splitting silently. Static parsing accepts at most 4 MiB, 200,000 AST nodes and depth 128 per Python source file, and in total 2 GiB of Python source, 268,435,456 (2^28) AST nodes and 100,000 literal marker calls, as described [below](#static-parse-budget). Bounded traversal counts nodes without first constructing an unbounded list; parser-depth and allocation failures become declaration errors. Reusable bundle count/depth limits remain separate from case cardinality.
 
 Retain up to 100,000 successful execution records (singleton cases or atomic batches) within a 256 MiB total cache budget, plus inventory records within a 64 MiB aggregate inventory budget. The inventory record-count bound is `max(8, selected_suite_count)`, at most 64 records. Enforce both count and byte limits under the cache lock when publishing: each publication scans the cache once, then accounts its new records incrementally. New records remain ineligible pending files in the invocation's private staging directory until the complete invocation has cleaned successfully. A cleanup failure discards those pending records and preserves previously valid hits. Each invocation's pending storage has separate bounded budgets of 100,000 records and 256 MiB for cases and of the inventory record-count bound and 64 MiB for inventory. Eviction changes performance only. Bounded output and record parsing apply during I/O, not after unbounded capture. Limits produce explicit errors and never silently truncate inventory.
 
@@ -521,6 +521,7 @@ pythonpath = ["."]
 test_roots = ["tests"]
 env = ["FEATURE_VARIANT"]
 max_visits = 200000
+max_output_bytes = 268435456
 
 [tool.pytest_telescope.defaults]
 inputs = ["tests/data/shared.json"]
@@ -537,11 +538,27 @@ workers = 2
 Paths are project-relative. Inputs accept explicit files, directories and globs.
 The optional `max_visits` setting controls the shared directory and glob discovery
 budget; it defaults to 200,000 and accepts integers from 1 to 100,000,000.
+The optional `max_output_bytes` setting bounds every structured result, as described
+[below](#structured-output-limit).
 Missing declared inputs, unknown fields/bundles, cyclic bundle references, malformed
 values and paths escaping the project are errors. Expected-absent paths must be
 absent in the source project and participate in identity. Relative leaf symlinks
 require their destination in the effective scope; other links require the exact
 selected frozen-tool binding described above. Explicit hidden glob components are supported.
+
+### Structured output limit
+
+Every structured result pytest-telescope writes (the static plan, the run result, and a
+refusal with its accounting) is limited to `max_output_bytes` bytes of encoded JSON.
+The limit defaults to 268,435,456 bytes (256 MiB). Set `max_output_bytes` in
+`[tool.pytest_telescope]` to an integer from 1 to 2,147,483,648 (2 GiB) to tighten or
+raise it; booleans, other non-integer values, zero, negative values and values above
+2 GiB are refused when the configuration loads. A result is encoded completely before any
+byte is written, so an over-limit result writes no partial JSON. An over-limit plan is a
+declaration error and an over-limit run result is an infrastructure error; both name the
+configured limit in bytes and the `max_output_bytes` setting. Late refusal accounting
+reserves room within the same limit. Refusals raised before the configuration loads use
+the default limit.
 
 The default suite keeps pytest configuration in this pyproject's `[tool.pytest.ini_options]`.
 [Independent suite declarations](scoped-execution.md) also support explicit
