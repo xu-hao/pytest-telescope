@@ -308,38 +308,50 @@ normal diagnostic logs. Ordinary sessions retain the inherited environment.
 
 ### Inputs in the static plan
 
-`python -m pytest_telescope plan` lists the inputs of every test file under
-`dependency_graph.file_inputs`, without importing project code. Test files that read the
-same files would each repeat one long list, so a set of paths that several test files read
-in common is stored once in `dependency_graph.shared_inputs`, and each test file names the
-sets it reads. This excerpt of a plan for a larger project shortens the shared set to three
-paths:
+`python -m pytest_telescope plan` lists the project files that each test file's scoped cases
+can read, without importing project code. `dependency_graph.file_inputs` maps every test file
+to a sorted list of paths. Test files that read many of the same files would each repeat
+them, so a set of paths that several test files read in common is stored once in
+`dependency_graph.shared_inputs`, under an id derived from its contents.
+`dependency_graph.file_shared` maps each test file that reads such sets to their ids, and that
+test file's `file_inputs` list holds only the paths it reads on its own.
+
+This excerpt of a real plan for three test files is abbreviated: `...` stands for the rest of
+the shared set, and the printed plan puts every path on its own line.
 
 ```text
 "dependency_graph": {
   "file_inputs": {
-    "tests/test_export.py": {"paths": ["tests/test_export.py"], "shared": ["7f24687c909f312a"]},
-    "tests/test_parse.py": {"paths": ["tests/test_parse.py"], "shared": ["7f24687c909f312a"]},
-    "tests/test_render.py": {
-      "paths": ["pkg/render.py", "tests/test_render.py"],
-      "shared": ["7f24687c909f312a"]
-    }
+    "tests/test_export.py": ["tests/test_export.py"],
+    "tests/test_parse.py": ["tests/test_parse.py"],
+    "tests/test_render.py": ["pkg/render.py", "tests/test_render.py"]
+  },
+  "file_shared": {
+    "tests/test_export.py": ["4ac45f17c835232c"],
+    "tests/test_parse.py": ["4ac45f17c835232c"],
+    "tests/test_render.py": ["4ac45f17c835232c"]
   },
   "shared_inputs": {
-    "7f24687c909f312a": ["pkg/__init__.py", "pkg/core.py", "tests/conftest.py"]
+    "4ac45f17c835232c": ["pkg/__init__.py", "pkg/core.py", "pkg/parts/__init__.py", ..., "tests/conftest.py"]
   }
 }
 ```
 
-A test file's inputs are its `paths` together with the paths of every shared set it names.
-A shared set's id is derived from its contents, so a set that does not change keeps its id
-from one plan to the next. Because each shared set is stored once, test files that read the
-same large set of files add only a short reference each. A set is shared only when that
-saves at least 1 KiB; otherwise each test file lists the paths itself, so a small project's
-plan lists every test file's inputs directly. From Python,
-`pytest_telescope.plan.resolved_inputs(plan, "tests/test_parse.py")` returns the sorted
-inputs of one test file from the dictionary `make_plan` returns or from the parsed output
-of `plan`.
+A test file's inputs are its `file_inputs` list together with the paths of every set that
+`file_shared` names for it. A set's id is 16 hexadecimal digits derived from its sorted paths,
+so a set that does not change keeps its id from one plan to the next. If two different sets
+ever had the same id, the plan is refused as an infrastructure failure (exit status 3)
+instead of merging them.
+
+A set is shared only when that makes the plan at least 1 KiB shorter, counting the id and
+the `file_shared` entry that each test file reading it adds. A real shared set therefore
+holds dozens of paths or more (the one above holds 44), and sharing never makes a plan longer.
+When test files share too little for that, the plan has neither `file_shared` nor
+`shared_inputs`, and `file_inputs` lists every test file's inputs in full.
+
+From Python, `pytest_telescope.plan.resolved_inputs(plan, "tests/test_parse.py")` returns the
+sorted inputs of one test file from the dictionary `make_plan` returns or from the parsed
+output of `plan`.
 
 ## Frozen tools
 

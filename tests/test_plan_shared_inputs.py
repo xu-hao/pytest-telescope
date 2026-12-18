@@ -1,7 +1,10 @@
 """The static plan stores each set of inputs that several test files share once."""
 
 import json
+import os
 import random
+import subprocess
+import sys
 from collections import Counter
 from pathlib import Path
 
@@ -135,6 +138,20 @@ def _grouped_project(root: Path, *, groups: int, tests: int, shared: int) -> Non
             )
 
 
+def _private_project(root: Path, *, tests: int) -> None:
+    """Test modules that each import one module of their own and share nothing else."""
+    _write(root, "pyproject.toml", CONFIG)
+    _write(root, "pkg/__init__.py", "")
+    for number in range(tests):
+        _write(root, f"pkg/private_{number:03d}.py", f"VALUE = {number}\n")
+        _write(
+            root,
+            f"tests/test_{number:03d}.py",
+            f"from pkg.private_{number:03d} import VALUE\n\n\ndef test_value():\n"
+            f"    assert VALUE == {number}\n",
+        )
+
+
 def _previous_representation(root: Path, cache: Path) -> dict[str, list[str]]:
     """Each test file's complete sorted input list, as the plan repeated it for every file."""
     manifest = model.load(root, cache_dir=cache)
@@ -155,6 +172,11 @@ def _rendered_bytes(preview: dict) -> int:
     return len(json.dumps(preview, sort_keys=True, indent=2).encode())
 
 
+def _graph_bytes(form: dict) -> int:
+    """The size of a dependency graph's input fields as the plan prints them."""
+    return _rendered_bytes({"dependency_graph": form})
+
+
 def test_every_file_resolves_to_the_inputs_the_plan_listed_before(tmp_path):
     root = tmp_path / "project"
     _layered_project(root)
@@ -170,7 +192,8 @@ def test_shared_sets_resolve_to_the_inputs_the_plan_listed_before(tmp_path):
     preview = make_plan(root, cache_dir=tmp_path / "plan-cache")
     graph = preview["dependency_graph"]
     assert len(graph["shared_inputs"]) == 3
-    assert all(entry["paths"] and entry["shared"] for entry in graph["file_inputs"].values())
+    assert all(graph["file_inputs"][name] for name in preview["inventory"])
+    assert set(graph["file_shared"]) == set(preview["inventory"])
     assert _resolved(preview) == _previous_representation(root, tmp_path / "load-cache")
 
 
@@ -178,9 +201,35 @@ def test_a_small_plan_lists_each_files_inputs_directly(tmp_path):
     root = tmp_path / "project"
     _layered_project(root)
     graph = make_plan(root, cache_dir=tmp_path / "cache")["dependency_graph"]
-    assert graph["shared_inputs"] == {}
-    assert {name: entry["paths"] for name, entry in graph["file_inputs"].items()} == LAYERED_INPUTS
-    assert all(entry["shared"] == [] for entry in graph["file_inputs"].values())
+    assert graph["file_inputs"] == LAYERED_INPUTS
+    assert "file_shared" not in graph
+    assert "shared_inputs" not in graph
+
+
+def test_a_plan_that_shares_nothing_renders_as_before_with_the_field_renamed(tmp_path):
+    root = tmp_path / "project"
+    _private_project(root, tests=30)
+    graph = make_plan(root, cache_dir=tmp_path / "plan-cache")["dependency_graph"]
+    previous = _previous_representation(root, tmp_path / "load-cache")
+    assert len(previous) == 30
+    assert set(graph) == {
+        "enabled",
+        "default_scoped",
+        "python_roots",
+        "include_conftest",
+        "cache",
+        "file_inputs",
+    }
+    assert graph["file_inputs"] == previous
+    before = {key: value for key, value in graph.items() if key != "file_inputs"}
+    before["files"] = previous
+    printed = json.dumps(graph, sort_keys=True, indent=2)
+    assert printed == json.dumps(before, sort_keys=True, indent=2).replace(
+        '"files": {', '"file_inputs": {', 1
+    )
+    assert len(printed) - len(json.dumps(before, sort_keys=True, indent=2)) == len(
+        "file_inputs"
+    ) - len("files")
 
 
 def test_plan_grows_by_a_reference_per_file_not_by_the_closure(tmp_path):
@@ -219,8 +268,7 @@ def test_each_shared_set_is_stored_once_under_an_id_derived_from_its_contents(tm
     second = make_plan(root, cache_dir=tmp_path / "cache-second")["dependency_graph"]
     assert set(second["shared_inputs"]) == set(first["shared_inputs"])
     assert (
-        second["file_inputs"]["tests/test_0_003.py"]["shared"]
-        == first["file_inputs"]["tests/test_0_000.py"]["shared"]
+        second["file_shared"]["tests/test_0_003.py"] == first["file_shared"]["tests/test_0_000.py"]
     )
 
 
@@ -245,18 +293,22 @@ def test_shared_inputs_resolve_exactly_for_arbitrary_overlaps():
         planned = {"dependency_graph": shared}
         assert {name: resolved_inputs(planned, name) for name in inputs} == inputs
         assert share_inputs(dict(reversed(inputs.items()))) == shared
-        references = Counter(
-            key for entry in shared["file_inputs"].values() for key in entry["shared"]
-        )
-        stored += len(shared["shared_inputs"])
-        assert set(references) == set(shared["shared_inputs"])
+        sets = shared.get("shared_inputs", {})
+        named = shared.get("file_shared", {})
+        assert all(named.values()), "a file that names no set has no entry"
+        references = Counter(key for keys in named.values() for key in keys)
+        stored += len(sets)
+        assert set(references) == set(sets)
         assert all(count >= 2 for count in references.values())
-        for name, entry in shared["file_inputs"].items():
+        for name in inputs:
             listed = [
-                *entry["paths"],
-                *(p for key in entry["shared"] for p in shared["shared_inputs"][key]),
+                *shared["file_inputs"][name],
+                *(path for key in named.get(name, ()) for path in sets[key]),
             ]
             assert len(listed) == len(set(listed)) == len(inputs[name])
+        assert _graph_bytes(shared) <= _graph_bytes({"file_inputs": inputs}), (
+            "sharing never makes the plan longer"
+        )
     assert stored > 40, "the overlaps are large enough for sets to be shared"
 
 
@@ -302,6 +354,84 @@ def test_two_shared_sets_with_one_id_are_refused(tmp_path, monkeypatch):
     monkeypatch.setattr(plan, "fingerprint", lambda value: "0" * 64)
     with pytest.raises(InfrastructureError, match="same id"):
         make_plan(root, cache_dir=tmp_path / "cache")
+
+
+def test_two_shared_sets_with_one_id_fail_the_cli_plan_as_an_infrastructure_error(
+    tmp_path, monkeypatch, capsys
+):
+    root = tmp_path / "project"
+    _grouped_project(root, groups=2, tests=3, shared=60)
+    monkeypatch.setattr(plan, "fingerprint", lambda value: "0" * 64)
+    monkeypatch.chdir(root)
+    assert controller.main(["plan"]) == 3
+    output = json.loads(capsys.readouterr().out)
+    assert output["status"] == "infrastructure_error"
+    assert "same id" in output["error"]
+
+
+def test_two_shared_sets_with_one_id_fail_the_plugin_plan_as_an_infrastructure_error(tmp_path):
+    root = tmp_path / "project"
+    _grouped_project(root, groups=2, tests=3, shared=60)
+    # A fresh interpreter that gives every shared set one id, then runs `pytest --telescope-plan`.
+    code = (
+        "import sys\n"
+        "import pytest\n"
+        "from pytest_telescope import plan\n"
+        "plan.fingerprint = lambda value: '0' * 64\n"
+        "sys.exit(pytest.main(['-q', '--telescope-plan']))\n"
+    )
+    environment = {
+        "PATH": os.defpath,
+        "HOME": str(root),
+        "TMPDIR": str(root),
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", code],
+        cwd=root,
+        env=environment,
+        text=True,
+        capture_output=True,
+        timeout=60,
+    )
+    assert result.returncode == 3, result.stdout + result.stderr
+    assert "same id" in result.stderr
+    assert "Traceback" not in result.stderr
+    assert result.stdout == ""
+
+
+@pytest.mark.parametrize(("readers", "modules"), [(3, 40), (20, 30), (400, 8)])
+def test_the_saving_the_plan_counts_is_the_saving_it_prints(readers, modules):
+    names = [f"tests/test_{number:04d}.py" for number in range(readers)]
+    common = [f"lib/module_{number:03d}.py" for number in range(modules)]
+    inputs = {name: sorted([name, *common]) for name in names}
+    shared = share_inputs(inputs)
+    assert list(shared["shared_inputs"].values()) == [common]
+    counted = plan.saving(common, readers, sum(len(name) + plan.LIST_OVERHEAD for name in names))
+    printed = _graph_bytes({"file_inputs": inputs}) - _graph_bytes(shared)
+    # The counted saving omits only the two mappings the plan adds (58 characters) and the
+    # comma that each list does not print after its last item.
+    assert counted - 60 <= printed <= counted + readers + 10
+
+
+def test_a_set_that_would_make_the_plan_longer_is_not_shared():
+    # Every test file reads one short helper. Naming it in each file adds an entry per file to
+    # `file_shared` that costs more than the helper's path costs to repeat.
+    helper = "tests/helpers/common_utils.py"
+    inputs = {
+        f"tests/test_{number:04d}.py": [helper, f"tests/test_{number:04d}.py"]
+        for number in range(400)
+    }
+    inputs = {name: sorted(paths) for name, paths in inputs.items()}
+    assert share_inputs(inputs) == {"file_inputs": inputs}
+
+    key = "0123456789abcdef"
+    forced = {
+        "file_inputs": {name: [name] for name in inputs},
+        "file_shared": {name: [key] for name in inputs},
+        "shared_inputs": {key: [helper]},
+    }
+    assert _graph_bytes(forced) > _graph_bytes({"file_inputs": inputs})
 
 
 def test_resolving_an_unlisted_file_or_a_missing_set_is_an_error(tmp_path):
