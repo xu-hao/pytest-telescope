@@ -11,7 +11,7 @@ execution](bubblewrap.md). The [result reference](result-schema.md) defines ever
 
 ```python
 from pytest_telescope.controller import run, error_result
-from pytest_telescope.plan import make_plan, resolved_inputs
+from pytest_telescope.plan import make_plan, resolved_declaration_inputs, resolved_inputs
 
 run(root, *, force=False, no_cache=False, explain=False, cache_dir=None,
     dep_graph_cache_dir=None, timeout=60, arguments=(), workers=None, suites=None,
@@ -20,6 +20,7 @@ run(root, *, force=False, no_cache=False, explain=False, cache_dir=None,
 make_plan(root, *, suites=None, structural_files=None, cache_dir=None,
     dep_graph_cache_dir=None)
 resolved_inputs(plan, filename)
+resolved_declaration_inputs(plan, declaration)
 error_result(error, *, fixture_guard=None)
 ```
 
@@ -66,6 +67,10 @@ error_result(error, *, fixture_guard=None)
   scoped cases can read, from the plan's `dependency_graph` (see the
   [plan format](specification.md#inputs-in-the-static-plan)). It raises `KeyError` for a
   test file the plan does not list and for a plan without a dependency graph.
+  `resolved_declaration_inputs(plan, declaration)` returns the sorted declared project
+  files of one row from `plan["declarations"]`, combining its `own_inputs` with any shared
+  sets named in its `shared` list from `plan["declaration_shared_inputs"]`; it raises
+  `KeyError` if `own_inputs` or a referenced shared set is missing.
 - `run` raises `DeclarationError` for invalid declarations and `UnsupportedCapability`
   (a `DeclarationError` subclass with a `capability` attribute) for refusals.
   After a session has started, these typed exceptions can retain immutable, versioned
