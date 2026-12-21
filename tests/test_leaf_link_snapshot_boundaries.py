@@ -765,3 +765,121 @@ def test_consumer():
         link.write_text("not a link\n")
     with pytest.raises(InfrastructureError, match="tool link"):
         snapshot(manifest, manifest.pool, tmp_path / "frozen")
+
+
+@pytest.mark.parametrize("scope", ["mixed", "wholly_scoped"])
+@pytest.mark.parametrize("link_state", ["missing", "file"])
+def test_leaf_link_targeting_deferred_or_replaced_tool_link_raises_declaration_error(
+    tmp_path, scope, link_state
+):
+    project = ToolProject(tmp_path / "project", tmp_path / "owned-tools")
+    project.add_tree("frontend", preserve=True, files={"data.txt": "tool-data\n"})
+    project.bind_link("frontend", path="tool_link")
+    # "alias" sorts before "tool_link" so validation visits the leaf link first.
+    (project.root / "alias").symlink_to("tool_link")
+    link = project.root / "tool_link"
+    link.unlink()
+    if link_state == "file":
+        link.write_text("not a link\n")
+    if scope == "mixed":
+        project.module(
+            "test_tool.py",
+            """import pytest
+def test_ordinary():
+    pass
+@pytest.mark.telescope(inputs=["alias"], tools=["frontend"])
+def test_consumer():
+    pass
+""",
+        )
+    else:
+        project.module(
+            "test_tool.py",
+            """import pytest
+pytestmark = pytest.mark.telescope(inputs=["alias"], tools=["frontend"])
+def test_consumer():
+    pass
+""",
+        )
+    expected = (
+        "cannot verify the declared frozen-tool project link"
+        if link_state == "missing"
+        else "cannot traverse a frozen tool link"
+    )
+    with pytest.raises(DeclarationError, match=expected):
+        load(project.root)
+    with pytest.raises(DeclarationError, match=expected):
+        controller.run(project.root, explain=True, timeout=20)
+
+
+@pytest.mark.parametrize("lock_name", ["frontend.lock", "frontend.py"])
+@pytest.mark.parametrize("lock_state", ["missing", "symlink_ancestor"])
+def test_leaf_link_targeting_deferred_tool_lock_preserves_canonical_error(
+    tmp_path, lock_name, lock_state
+):
+    project = ToolProject(tmp_path / "project", tmp_path / "owned-tools")
+    project.add_tree("frontend", preserve=True, files={"data.txt": "tool-data\n"})
+    lock_rel = f"locks/{lock_name}"
+    project.pin_lock("frontend", path=lock_rel, content="lock\n")
+    alias_name = "alias.py" if lock_name.endswith(".py") else "alias.dat"
+    (project.root / alias_name).symlink_to(lock_rel)
+    project.module(
+        "test_tool.py",
+        f"""import pytest
+pytestmark = pytest.mark.telescope(inputs=[{alias_name!r}], tools=["frontend"])
+def test_consumer():
+    pass
+""",
+    )
+    (project.root / lock_rel).unlink()
+    if lock_state == "symlink_ancestor":
+        real_locks = project.root / "real_locks"
+        real_locks.mkdir()
+        (real_locks / lock_name).write_text("lock\n")
+        (project.root / "locks").rmdir()
+        (project.root / "locks").symlink_to("real_locks", target_is_directory=True)
+
+    # Must not crash with KeyError or preempt tool_capture._pins() with InfrastructureError.
+    assert load(project.root).pool is not None
+    if lock_state == "missing":
+        with pytest.raises(DeclarationError, match="a declared frozen-tool lock is missing"):
+            controller.run(project.root, explain=True, timeout=20)
+    else:
+        report = controller.run(project.root, explain=True, timeout=20)
+        assert report["status"] == "infrastructure_error", report
+        assert report["collection"]["reason"] == "cannot read a declared frozen-tool lock"
+
+
+def test_non_tool_suite_validates_symlink_matching_other_suites_tool_lock(tmp_path):
+    project = ToolProject(tmp_path / "project", tmp_path / "owned-tools")
+    project.add_tree("frontend", preserve=True, files={"data.txt": "tool-data\n"})
+    project.pin_lock("frontend", path="shared.lock", content="lock\n")
+    put(
+        project.root,
+        "pyproject.toml",
+        "[tool.pytest_telescope]\n"
+        "[tool.pytest_telescope.dependency_graph]\nenabled = false\n"
+        "[tool.pytest_telescope.tools.frontend]\n"
+        'format = "frozen-tool-v1"\nmanifest = "tool-locks/frontend.json"\n'
+        '[tool.pytest_telescope.suites.a]\nroot = "a"\ncwd = "a"\ntest_roots = ["a"]\nconfig = "a/pytest.ini"\n'
+        '[tool.pytest_telescope.suites.b]\nroot = "b"\ncwd = "b"\ntest_roots = ["b"]\nconfig = "b/pytest.ini"\n',
+    )
+    put(project.root, "a/pytest.ini", "[pytest]\n")
+    put(project.root, "b/pytest.ini", "[pytest]\n")
+    put(project.root, "other.txt", "x\n")
+    (project.root / "shared.lock").unlink()
+    (project.root / "shared.lock").symlink_to("other.txt")
+    put(
+        project.root,
+        "a/test_a.py",
+        'import pytest\npytestmark = pytest.mark.telescope(tools=["frontend"])\n'
+        "def test_a(): pass\n",
+    )
+    put(
+        project.root,
+        "b/test_b.py",
+        'import pytest\npytestmark = pytest.mark.telescope(inputs=["shared.lock"])\n'
+        "def test_b(): pass\n",
+    )
+    with pytest.raises(DeclarationError, match="target"):
+        load(project.root)

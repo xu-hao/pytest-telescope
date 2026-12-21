@@ -2,6 +2,36 @@
 
 ## Unreleased
 
+### Breaking changes
+
+- **The static plan stores each shared declared-input set once.**
+  `declarations[].inputs` in the output of `python -m pytest_telescope plan`,
+  `pytest --telescope-plan` and `plan.make_plan` repeated every declaration's complete
+  declared input list, so a plan grew with the number of declarations times the size of the
+  bundles or directories they share. Each row in `declarations` now lists the sorted paths
+  declared on its own in `own_inputs`. Each set of paths that several declarations share is
+  stored once at the top level of the plan under `declaration_shared_inputs`, keyed by the
+  same 16-hex-digit content-derived id as `dependency_graph.shared_inputs`, and each
+  declaration row that uses such sets names their ids in `shared`; a declaration that uses
+  none has no `shared` field. A declaration's inputs are its `own_inputs` list plus the paths
+  of every set its `shared` list names, and
+  `pytest_telescope.plan.resolved_declaration_inputs(plan, declaration)` returns them as the
+  sorted list that `declaration["inputs"]` held. Code that read `declaration["inputs"]` now
+  fails with a `KeyError` and must read `own_inputs` (plus `shared` /
+  `declaration_shared_inputs`) or call `resolved_declaration_inputs`. A set is shared only
+  when that makes the plan at least 1 KiB shorter, counting the `shared` entry and set id each
+  declaration adds, so sharing never lengthens a plan; a plan that shares no declaration sets
+  omits `declaration_shared_inputs` and every row's `shared` field. Cache keys are computed
+  from resolved inputs rather than from the plan, so the new form changes no cache key.
+  Untargeted `python -m pytest_telescope deps` stays expanded because each target's
+  `provenance` maps every reached file to a target-rooted dependency chain (most of its
+  output), so path-set sharing alone cannot remove its repetition without introducing a
+  separate provenance format; use `plan` for a compact whole-project map or pass explicit
+  targets to `deps`. On a synthetic project of 3,000 declarations across 400 distinct input
+  lists (350 files per declaration via overlapping bundles), the plan shrinks from about
+  44.0 MB to about 1.52 MB (and from 44.3 MB to 1.76 MB when every declaration also adds one
+  private file).
+
 ### Fixes
 
 - **Enforce leaf-link and snapshot boundaries against admitted and frozen inputs.**

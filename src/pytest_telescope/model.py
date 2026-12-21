@@ -269,6 +269,7 @@ def _validate_leaf_link(
     scope_error_cls=None,
     dir_error_cls=None,
     pool_tool_links=None,
+    deferred_locks=(),
 ):
     """Follow a non-tool leaf link strictly within ``inputs`` / ``absent`` entries.
 
@@ -284,18 +285,28 @@ def _validate_leaf_link(
     name, seen = origin, set()
     while True:
         kind, text = entry(name)
+        if name in tool_links:
+            if kind == "deferred":
+                raise scope_error_cls("cannot verify the declared frozen-tool project link")
+            raise error_cls("leaf symlink target cannot traverse a frozen tool link")
+        if pool_tool_links and name in pool_tool_links:
+            if kind == "deferred":
+                raise scope_error_cls("cannot verify the declared frozen-tool project link")
+            if kind != "symlink" or text != pool_tool_links[name]["target"]:
+                if error_cls is InfrastructureError:
+                    raise error_cls("frozen tool link disagrees with its admitted binding")
+                raise scope_error_cls("frozen-tool project link differs from its declaration")
+            raise scope_error_cls("project link requires its selected frozen tool")
+        if kind == "deferred":
+            if name in deferred_locks:
+                return
+            raise error_cls("leaf symlink target must be a regular file or explicitly absent")
         if kind in {"file", "absent"}:
             return
         if kind == "directory":
             raise dir_error_cls("symlink directories are unsupported")
         if kind != "symlink":
             raise error_cls("leaf symlink target must be a regular file or explicitly absent")
-        if name in tool_links:
-            raise error_cls("leaf symlink target cannot traverse a frozen tool link")
-        if pool_tool_links and name in pool_tool_links:
-            if text != pool_tool_links[name]["target"]:
-                raise error_cls("frozen tool link disagrees with its admitted binding")
-            raise scope_error_cls("project link requires its selected frozen tool")
         if name in seen or len(seen) >= 64:
             raise error_cls("cyclic or overly deep leaf symlink chain")
         if not text or "\x00" in text or Path(text).is_absolute():
@@ -330,6 +341,7 @@ def _admit_entries(root, pool, *, lock_paths=()):
             if name in deferred:
                 # Defer missing or unstatable frozen-tool locks and links to their
                 # canonical validators (tool_capture._pins / _validate_scope_records).
+                admitted[name] = ("deferred", None)
                 continue
             raise InfrastructureError("cannot verify declared input during admission") from exc
         admitted[name] = (kind, target)
@@ -357,7 +369,9 @@ def _validate_pool_links(pool, admitted_entries, *, lock_paths=()):
     """Reject initially undeclared non-tool leaf-link targets across mixed or scoped files."""
     inputs, absent = set(pool.inputs), set(pool.absent)
     for name in pool.inputs:
-        if name in pool.tool_links or name in lock_paths:
+        if name in pool.tool_links:
+            continue
+        if name in lock_paths and admitted_entries[name][0] == "deferred":
             continue
         if admitted_entries[name][0] == "symlink":
             _validate_leaf_link(
@@ -368,6 +382,7 @@ def _validate_pool_links(pool, admitted_entries, *, lock_paths=()):
                 pool.tool_links,
                 error_cls=DeclarationError,
                 dir_error_cls=lambda message: UnsupportedCapability("project:links", message),
+                deferred_locks=lock_paths,
             )
 
 
@@ -514,8 +529,6 @@ class StaticDiscovery:
         inputs, absent = set(pool.inputs), set(pool.absent)
         for origin in pool.inputs:
             if not origin.endswith(".py") or origin in pool.tool_links:
-                continue
-            if entries is not None and origin not in entries:
                 continue
             try:
                 name = follow_source(origin, entry, inputs, absent, pool.tool_links)
@@ -1290,13 +1303,18 @@ def load(
         if pool is not None:
             for collection in collections:
                 if collection is not None:
+                    collection_locks = {
+                        row["path"]
+                        for name in collection.tools
+                        for row in tools[name].document["locks"]
+                    }
                     _validate_scope_records(
                         root,
                         collection,
                         admitted_entries,
                         admitted_conftests,
                         frozen=False,
-                        lock_paths=lock_paths,
+                        lock_paths=collection_locks,
                         pool_tool_links=pool.tool_links,
                     )
             _validate_pool_links(pool, admitted_entries, lock_paths=lock_paths)
@@ -1332,36 +1350,6 @@ def load(
         admitted_entries=admitted_entries,
         admitted_conftests=admitted_conftests,
     )
-
-
-def validate_scope(root, unit):
-    from .tool_context import validate_environment
-
-    validate_environment(unit.env, unit.tools)
-    inputs, absent = set(unit.inputs), set(unit.absent)
-    for test in unit.tests:
-        for parent in (root / test).parents:
-            if not parent.is_relative_to(root):
-                break
-            conftest = parent / "conftest.py"
-            if conftest.is_file() and conftest.relative_to(root).as_posix() not in inputs:
-                raise DeclarationError("declare every applicable conftest.py before execution")
-    for name in inputs:
-        path = root / name
-        if name in unit.tool_links:
-            from .tool_context import validate_project_link
-
-            validate_project_link(root, unit.tool_links[name])
-            continue
-        if path.is_symlink():
-            resolved = path.resolve()
-            if not resolved.is_relative_to(root):
-                raise DeclarationError("project link requires its selected frozen tool")
-            target = resolved.relative_to(root).as_posix()
-            if target not in inputs and target not in absent:
-                raise DeclarationError(
-                    "declare a symlink's target or its expected absence explicitly"
-                )
 
 
 def scoped_item(manifest, item):
@@ -1432,6 +1420,12 @@ def _validate_scope_records(
                     )
                 raise DeclarationError("cannot verify the declared frozen-tool project link")
             kind, target = entry(name)
+            if kind == "deferred":
+                if frozen:
+                    raise InfrastructureError(
+                        "case scope was not part of the frozen discovery union"
+                    )
+                raise DeclarationError("cannot verify the declared frozen-tool project link")
             if kind != "symlink":
                 if frozen:
                     raise InfrastructureError("frozen tool link record is not a symlink")
@@ -1454,12 +1448,18 @@ def _validate_scope_records(
                     )
                 raise DeclarationError("cannot verify the declared frozen-tool project link")
             kind, target = entry(name)
+            if kind == "deferred":
+                if frozen:
+                    raise InfrastructureError(
+                        "case scope was not part of the frozen discovery union"
+                    )
+                raise DeclarationError("cannot verify the declared frozen-tool project link")
             if frozen and (kind != "symlink" or target != known_tool_links[name]["target"]):
                 raise InfrastructureError("frozen tool link disagrees with its admitted binding")
             if not frozen and kind != "symlink":
                 raise DeclarationError("frozen-tool project link differs from its declaration")
             raise DeclarationError("project link requires its selected frozen tool")
-        if not frozen and name in lock_paths:
+        if not frozen and name in lock_paths and name in records and entry(name)[0] == "deferred":
             continue
         kind, _ = entry(name)
         if kind == "symlink":
@@ -1475,6 +1475,7 @@ def _validate_scope_records(
                 if frozen
                 else lambda message: UnsupportedCapability("project:links", message),
                 pool_tool_links=known_tool_links,
+                deferred_locks=() if frozen else lock_paths,
             )
 
 
