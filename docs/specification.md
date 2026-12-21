@@ -308,13 +308,16 @@ normal diagnostic logs. Ordinary sessions retain the inherited environment.
 
 ### Inputs in the static plan
 
-`python -m pytest_telescope plan` lists the project files that each test file's scoped cases
-can read, without importing project code. `dependency_graph.file_inputs` maps every test file
-to a sorted list of paths. Test files that read many of the same files would each repeat
-them, so a set of paths that several test files read in common is stored once in
-`dependency_graph.shared_inputs`, under an id derived from its contents.
-`dependency_graph.file_shared` maps each test file that reads such sets to their ids, and that
-test file's `file_inputs` list holds only the paths it reads on its own.
+`python -m pytest_telescope plan` lists both the project files that each test file's scoped
+cases can read through the dependency graph and the inputs declared by each literal marker,
+without importing project code.
+
+In `dependency_graph`, `file_inputs` maps every test file to a sorted list of paths. Test
+files that read many of the same files would each repeat them, so a set of paths that several
+test files read in common is stored once in `dependency_graph.shared_inputs`, under an id
+derived from its contents. `dependency_graph.file_shared` maps each test file that reads such
+sets to their ids, and that test file's `file_inputs` list holds only the paths it reads on
+its own.
 
 This excerpt of a real plan for three test files is abbreviated: `...` stands for the rest of
 the shared set, and the printed plan puts every path on its own line.
@@ -337,21 +340,76 @@ the shared set, and the printed plan puts every path on its own line.
 }
 ```
 
-A test file's inputs are its `file_inputs` list together with the paths of every set that
-`file_shared` names for it. A set's id is 16 hexadecimal digits derived from its sorted paths,
-so a set that does not change keeps its id from one plan to the next. If two different sets
-ever had the same id, the plan is refused as an infrastructure failure (exit status 3)
-instead of merging them.
+`declarations` uses the same shared-set form for declared inputs (such as expanded directories
+and bundles). Each declaration row lists the paths declared on its own in `own_inputs`. A set
+of paths that several declarations share is stored once at the top level of the plan in
+`declaration_shared_inputs`, under an id derived from its contents, and each declaration row
+that uses such sets names their ids in `shared` (omitted from rows that use none).
 
-A set is shared only when that makes the plan at least 1 KiB shorter, counting the id and
-the `file_shared` entry that each test file reading it adds. A real shared set therefore
-holds dozens of paths or more (the one above holds 44), and sharing never makes a plan longer.
-When test files share too little for that, the plan has neither `file_shared` nor
-`shared_inputs`, and `file_inputs` lists every test file's inputs in full.
+This abbreviated excerpt shows two declarations that share one large bundle (`...` stands for
+the rest of the shared set, and the printed plan puts every path on its own line):
+
+```text
+"declaration_shared_inputs": {
+  "7568839f90b66368": ["data/bundle/item_000.json", "data/bundle/item_001.json", ..., "data/bundle/item_043.json"]
+},
+"declarations": [
+  {
+    "absent": [],
+    "cache": true,
+    "env": [],
+    "file": "tests/test_export.py",
+    "line": 4,
+    "own_inputs": ["data/export.json"],
+    "route": "scoped",
+    "scope": ["test_export"],
+    "shared": ["7568839f90b66368"],
+    "tools": []
+  },
+  {
+    "absent": [],
+    "cache": true,
+    "env": [],
+    "file": "tests/test_render.py",
+    "line": 4,
+    "own_inputs": [],
+    "route": "scoped",
+    "scope": ["test_render"],
+    "shared": ["7568839f90b66368"],
+    "tools": []
+  }
+]
+```
+
+A test file's discovered inputs are its `file_inputs` list together with the paths of every
+set that `file_shared` names for it. A declaration's inputs are its `own_inputs` list together
+with the paths of every set that its `shared` list names in `declaration_shared_inputs`. Each
+set's id is 16 hexadecimal digits derived from its sorted paths, so a set that does not change
+keeps its id from one plan to the next. If two different sets in either table ever had the
+same id, the plan is refused as an infrastructure failure (exit status 3) instead of merging
+them.
+
+A set is shared only when that makes the plan at least 1 KiB shorter, counting the id and the
+`file_shared` or `shared` entry that each reader adds. A real shared set therefore holds
+dozens of paths or more (each example above holds 44), and sharing never makes a plan longer.
+When test files share too little for that, `dependency_graph` has neither `file_shared` nor
+`shared_inputs`, and `file_inputs` lists every test file's inputs in full. Likewise, when
+declarations share too little for that, the plan has neither `declaration_shared_inputs` nor
+`shared` on any declaration row, and `own_inputs` lists every declaration's inputs in full.
 
 From Python, `pytest_telescope.plan.resolved_inputs(plan, "tests/test_parse.py")` returns the
-sorted inputs of one test file from the dictionary `make_plan` returns or from the parsed
-output of `plan`.
+sorted discovered inputs of one test file, and
+`pytest_telescope.plan.resolved_declaration_inputs(plan, declaration)` returns the sorted
+declared inputs of one row from `plan["declarations"]`, from either the dictionary `make_plan`
+returns or the parsed output of `plan`.
+
+`python -m pytest_telescope deps` keeps each target's `inputs` and `provenance` expanded even
+when invoked without explicit targets. Because `provenance` maps every reached file to a
+dependency chain starting at that target (accounting for most of the untargeted output),
+sharing only `inputs` would leave `deps` growing with targets times closure size while
+breaking its schema, and deduplicating target-rooted provenance chains would require a
+separate format. Use `plan` for a compact whole-project input map, or pass explicit targets to
+`deps` when inspecting why specific files or tests include their inputs.
 
 ## Frozen tools
 

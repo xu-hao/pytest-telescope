@@ -7,7 +7,7 @@ from frozen_tool_fixtures import ToolProject, put
 
 from pytest_telescope import model
 from pytest_telescope.model import UnsupportedCapability
-from pytest_telescope.plan import make_plan
+from pytest_telescope.plan import make_plan, resolved_declaration_inputs
 
 
 def bundle_project(tmp_path, files, consumers):
@@ -35,15 +35,18 @@ def test_shared_bundle_uses_one_bounded_expansion(tmp_path, monkeypatch):
     plan = make_plan(project.root)
     expected = {f"package/value{index}.txt" for index in range(80)}
     assert len(plan["declarations"]) == 12
-    assert all(expected <= set(row["inputs"]) for row in plan["declarations"])
+    assert all(
+        expected <= set(resolved_declaration_inputs(plan, row)) for row in plan["declarations"]
+    )
     assert {
         name
         for row in plan["declarations"]
-        for name in row["inputs"]
+        for name in resolved_declaration_inputs(plan, row)
         if name.startswith("consumer-inputs/")
     } == {f"consumer-inputs/value{index}.txt" for index in range(12)}
     assert all(
-        sum(name.startswith("consumer-inputs/") for name in row["inputs"]) == 1
+        sum(name.startswith("consumer-inputs/") for name in resolved_declaration_inputs(plan, row))
+        == 1
         for row in plan["declarations"]
     )
     assert plan["tools"] == {}
@@ -53,15 +56,19 @@ def test_many_consumers_of_one_real_bundle_fit_discovery_budget(tmp_path):
     project = bundle_project(tmp_path, 2000, 100)
     plan = make_plan(project.root)
     assert len(plan["declarations"]) == 100
-    assert all("package/value1999.txt" in row["inputs"] for row in plan["declarations"])
+    assert all(
+        "package/value1999.txt" in resolved_declaration_inputs(plan, row)
+        for row in plan["declarations"]
+    )
     assert {
         name
         for row in plan["declarations"]
-        for name in row["inputs"]
+        for name in resolved_declaration_inputs(plan, row)
         if name.startswith("consumer-inputs/")
     } == {f"consumer-inputs/value{index}.txt" for index in range(100)}
     assert all(
-        sum(name.startswith("consumer-inputs/") for name in row["inputs"]) == 1
+        sum(name.startswith("consumer-inputs/") for name in resolved_declaration_inputs(plan, row))
+        == 1
         for row in plan["declarations"]
     )
     assert plan["tools"] == {}

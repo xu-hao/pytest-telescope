@@ -192,7 +192,7 @@ def test_plan_is_sorted_complete_and_does_not_import(project):
                 "line": 2,
                 "scope": [],
                 "route": "scoped",
-                "inputs": ["conftest.py", "data.json", "helper.py"],
+                "own_inputs": ["conftest.py", "data.json", "helper.py"],
                 "absent": [],
                 "env": [],
                 "tools": [],

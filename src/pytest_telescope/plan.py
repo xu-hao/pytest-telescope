@@ -20,14 +20,21 @@ LIST_OVERHEAD = 21
 MINIMUM_SAVING = 1024
 
 
-def saving(paths, readers, entries):
-    """Characters saved by storing `paths` once and naming them in each of `readers` files.
+def saving(paths, readers, entries, *, depth=2):
+    """Characters saved by storing `paths` once and naming them in each of `readers` entries.
 
-    `entries` is what the readers that name no other set yet add to `file_shared` by naming
-    this one: their entry in that mapping costs the file name and a list.
+    `entries` is what the readers that name no other set yet add by naming this one: their
+    first reference entry costs its key and a list. `depth` is the nesting depth of the
+    shared-sets mapping in the printed plan (2 inside `dependency_graph`, 1 at top level).
     """
     copy = sum(len(path) + ITEM_OVERHEAD for path in paths)
-    stored = copy + SHARED_ID_LENGTH + LIST_OVERHEAD
+    shift = 2 * (2 - depth)
+    stored = (
+        sum(len(path) + ITEM_OVERHEAD - shift for path in paths)
+        + SHARED_ID_LENGTH
+        + LIST_OVERHEAD
+        - 2 * shift
+    )
     references = readers * (SHARED_ID_LENGTH + ITEM_OVERHEAD)
     return readers * copy - stored - references - entries
 
@@ -90,6 +97,83 @@ def resolved_inputs(plan, filename):
     return sorted(inputs)
 
 
+def share_declaration_inputs(inputs):
+    """Split each declaration's inputs into its own paths and the sets it shares.
+
+    `inputs` is an iterable of sorted project-file lists, one per declaration row.
+    Paths declared by exactly the same declarations form one block. A block declared by
+    several declarations is stored once in `declaration_shared_inputs` under an id derived
+    from its contents, and each declaration names it in `shared`, when that makes the plan
+    at least `MINIMUM_SAVING` characters shorter (see `saving`). Every other block is listed
+    in `own_inputs` for each of its declarations. A plan that shares no declaration sets has
+    neither `shared` on any declaration nor `declaration_shared_inputs`.
+    """
+    rows = list(inputs)
+    by_raw = {}
+    for index, paths in enumerate(rows):
+        by_raw.setdefault(tuple(paths), []).append(index)
+    by_list = {}
+    for raw, indices in by_raw.items():
+        by_list.setdefault(tuple(sorted(set(raw))), []).extend(indices)
+    groups = list(by_list.items())
+    readers = {}
+    for group_index, (paths_tuple, _) in enumerate(groups):
+        for path in paths_tuple:
+            readers.setdefault(path, []).append(group_index)
+    blocks = {}
+    for path, who_groups in readers.items():
+        blocks.setdefault(tuple(who_groups), []).append(path)
+    for paths in blocks.values():
+        paths.sort()
+    own = [[] for _ in rows]
+    named = {}
+    shared = {}
+    entry_cost = len("shared") + LIST_OVERHEAD
+    # The sets that save the most come first, so the `shared` field they add to a declaration
+    # is already there for the smaller sets that the same declarations read.
+    for who, paths in sorted(
+        (
+            ([index for group in who_groups for index in groups[group][1]], paths)
+            for who_groups, paths in blocks.items()
+        ),
+        key=lambda block: (-saving(block[1], len(block[0]), 0, depth=1), block[1]),
+    ):
+        fresh = sum(1 for index in who if index not in named)
+        entries = fresh * entry_cost
+        if saving(paths, len(who), entries, depth=1) < MINIMUM_SAVING:
+            for index in who:
+                own[index].extend(paths)
+            continue
+        key = fingerprint(paths)[:SHARED_ID_LENGTH]
+        if key in shared:
+            raise InfrastructureError(f"two shared input sets have the same id {key}")
+        shared[key] = paths
+        for index in who:
+            named.setdefault(index, []).append(key)
+    for paths in own:
+        paths.sort()
+    result = {
+        "declarations": [
+            {
+                "own_inputs": own[index],
+                **({"shared": sorted(named[index])} if index in named else {}),
+            }
+            for index in range(len(rows))
+        ]
+    }
+    if shared:
+        result["declaration_shared_inputs"] = dict(sorted(shared.items()))
+    return result
+
+
+def resolved_declaration_inputs(plan, declaration):
+    """The sorted project files declared by one row of a static plan's `declarations`."""
+    inputs = set(declaration["own_inputs"])
+    for key in declaration.get("shared", ()):
+        inputs.update(plan["declaration_shared_inputs"][key])
+    return sorted(inputs)
+
+
 def make_plan(
     root, *, suites=None, structural_files=None, cache_dir=None, dep_graph_cache_dir=None
 ):
@@ -125,6 +209,9 @@ def build_plan(
     )
     try:
         mode = execution_mode(manifest.execution)
+        shared_declarations = share_declaration_inputs(
+            manifest.declarations[row["id"]].inputs for row in manifest.registry
+        )
         result = {
             "mode": "plan-only",
             "execution": {
@@ -182,7 +269,7 @@ def build_plan(
                     "line": row["position"][0],
                     "scope": row["owner"],
                     "route": "scoped" if scoping(row) else "ordinary",
-                    "inputs": manifest.declarations[row["id"]].inputs,
+                    **row_inputs,
                     "absent": manifest.declarations[row["id"]].absent,
                     "tools": manifest.declarations[row["id"]].tools,
                     "cache": manifest.declarations[row["id"]].cache,
@@ -192,8 +279,15 @@ def build_plan(
                         | set(manifest.declarations[row["id"]].env)
                     ),
                 }
-                for row in manifest.registry
+                for row, row_inputs in zip(
+                    manifest.registry, shared_declarations["declarations"], strict=True
+                )
             ],
+            **(
+                {"declaration_shared_inputs": shared_declarations["declaration_shared_inputs"]}
+                if "declaration_shared_inputs" in shared_declarations
+                else {}
+            ),
         }
         return result, manifest.max_output_bytes
     finally:
