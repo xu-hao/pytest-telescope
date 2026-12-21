@@ -32,6 +32,22 @@
   44.0 MB to about 1.52 MB (and from 44.3 MB to 1.76 MB when every declaration also adds one
   private file).
 
+### Fixes
+
+- **Enforce leaf-link and snapshot boundaries against admitted and frozen inputs.**
+  `model.load()` now records admitted pool entry kinds/link texts and applicable
+  `conftest.py` paths (deferring missing or unstatable frozen-tool locks and links to
+  their canonical validators) and validates collection units and non-tool leaf-link
+  chains across mixed and scoped pools, including intermediate symlink hops.
+  `model.snapshot()` now rejects non-tool leaf symlinks whose kind or link text
+  changed after admission, declared tool links replaced by non-symlinks, or frozen
+  chains resolving to a directory, non-regular file, cycle, or undeclared path, with
+  `InfrastructureError`. After snapshotting, `model.case_unit()` and
+  `controller.execute()` validate leaf links, frozen tool-link bindings (preserving
+  `DeclarationError` when a case omits a pool-selected tool link), and applicable
+  `conftest.py` presence against admitted/frozen snapshot records instead of re-reading
+  mutable live paths under `manifest.root`.
+
 ### Changed
 
 - **Declare AGCoord overflow toolchain image.** Added `.agcoord/overflow.json`,

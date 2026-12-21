@@ -544,7 +544,13 @@ Missing declared inputs, unknown fields/bundles, cyclic bundle references, malfo
 values and paths escaping the project are errors. Expected-absent paths must be
 absent in the source project and participate in identity. Relative leaf symlinks
 require their destination in the effective scope; other links require the exact
-selected frozen-tool binding described above. Explicit hidden glob components are supported.
+selected frozen-tool binding described above. During snapshotting, each non-tool leaf
+symlink must remain unchanged from initial admission and resolve within the snapshot
+to a regular file or an explicitly absent declared path (never a directory or other
+unsupported file type); any mismatch refuses with `InfrastructureError`. Once the pool
+is frozen, per-case composition validates leaf links and applicable `conftest.py`
+presence against admitted and frozen snapshot records rather than re-reading the live
+checkout. Explicit hidden glob components are supported.
 
 ### Structured output limit
 

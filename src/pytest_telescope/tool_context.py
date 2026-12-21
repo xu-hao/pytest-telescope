@@ -495,32 +495,37 @@ def linked_input(name, links):
     return None
 
 
+def validate_project_link_target(project, row, actual_target):
+    """Validate a captured or live project link target without touching the filesystem."""
+    if actual_target != row["target"]:
+        raise DeclarationError("frozen-tool project link differs from its declaration")
+    target = Path(row["source"]) / row["subpath"]
+    # Literal normalization is sufficient here: actual target links are verified
+    # against pinned records during capture, never followed as an ambient input. The
+    # link is captured at the project's own path and shown at /project, so relative
+    # text must reach the pinned target from both.
+    for location in (Path(project), Path("/project")):
+        resolved = (
+            os.path.normpath(location / row["path"] / ".." / row["target"])
+            if not Path(row["target"]).is_absolute()
+            else os.path.normpath(row["target"])
+        )
+        if resolved != os.path.normpath(target):
+            unsupported(
+                "layout",
+                "the project link does not resolve to its pinned target in the frozen view",
+            )
+
+
 def validate_project_link(project, row):
     """The project link is preserved, never followed while opening its ancestors."""
     try:
         with parent_fd(project, row["path"]) as (directory, leaf):
             before = os.stat(leaf, dir_fd=directory, follow_symlinks=False)
-            if (
-                not stat.S_ISLNK(before.st_mode)
-                or os.readlink(leaf, dir_fd=directory) != row["target"]
-            ):
+            if not stat.S_ISLNK(before.st_mode):
                 raise DeclarationError("frozen-tool project link differs from its declaration")
-        target = Path(row["source"]) / row["subpath"]
-        # Literal normalization is sufficient here: actual target links are verified
-        # against pinned records during capture, never followed as an ambient input. The
-        # link is captured at the project's own path and shown at /project, so relative
-        # text must reach the pinned target from both.
-        for location in (Path(project), Path("/project")):
-            resolved = (
-                os.path.normpath(location / row["path"] / ".." / row["target"])
-                if not Path(row["target"]).is_absolute()
-                else os.path.normpath(row["target"])
-            )
-            if resolved != os.path.normpath(target):
-                unsupported(
-                    "layout",
-                    "the project link does not resolve to its pinned target in the frozen view",
-                )
+            actual = os.readlink(leaf, dir_fd=directory)
+        validate_project_link_target(project, row, actual)
     except OSError as exc:
         raise DeclarationError("cannot verify the declared frozen-tool project link") from exc
 
