@@ -424,8 +424,9 @@ no_overflow = true`.
 - **Portable in a non-privileged overflow container** (no `--no-overflow` needed):
   `ruff check .`, `ruff format --check .`, `python -m build`, `twine check --strict`,
   strict Sphinx `dirhtml` builds (`sphinx -n -W --keep-going -b dirhtml docs <site>`),
-  and unit/protocol tests that do not launch Bubblewrap (pass `PYTHONPATH=src` if the
-  package is not installed in `/opt/venv`).
+  and unit/protocol tests that do not launch Bubblewrap (run
+  `pip install --no-deps --no-build-isolation -e .` first, since tests query package
+  metadata via `importlib.metadata`).
 - **Host-bound (require `--no-overflow` or a pool advertising the `userns` capability)**:
   the full gate (`scripts/check.py`, which runs real Bubblewrap functional tests and
   verifies the installed wheel) and functional suites that launch real `bwrap`
@@ -434,6 +435,7 @@ no_overflow = true`.
   `tests/test_cache_concurrency.py`, `tests/test_case_markers.py`,
   `tests/test_frozen_tool_startup_request.py`, `tests/test_isolated_child_imports.py`,
   `tests/test_location_blind_view.py`, `tests/test_one_path_view.py`,
+  `tests/test_routing.py::test_configured_workers_appear_in_plan_and_report`,
   `tests/test_scoped_execution.py`, `tests/test_structural_override.py`, and
   `tests/test_worker_contract.py`).
 
