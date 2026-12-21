@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Fixes
+
+- **Enforce leaf-link and snapshot boundaries against admitted and frozen inputs.**
+  `model.load()` now records admitted pool entry kinds/link texts and applicable
+  `conftest.py` paths and validates non-tool leaf-link chains across mixed and scoped
+  pools. `model.snapshot()` now rejects non-tool leaf symlinks whose kind or link text
+  changed after admission, or whose frozen chain resolves to a directory, non-regular
+  file, cycle, or undeclared path, with `InfrastructureError`. After snapshotting,
+  `model.case_unit()` and `controller.execute()` validate leaf links, frozen tool
+  link bindings, and applicable `conftest.py` presence against admitted/frozen snapshot
+  records instead of re-reading mutable live paths under `manifest.root`.
+
 ### Changed
 
 - **Declare AGCoord overflow toolchain image.** Added `.agcoord/overflow.json`,

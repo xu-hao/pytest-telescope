@@ -1523,7 +1523,7 @@ def execute(
                             for name in entry["markers"]
                         }
                     if signature not in scopes:
-                        unit = case_unit(manifest, item, suite)
+                        unit = case_unit(manifest, item, suite, records=record_map)
                         tool_view = tools.view(unit.tools)
                         inputs = tuple(unit.inputs)
                         if inputs not in frozen_scope_hashes:
