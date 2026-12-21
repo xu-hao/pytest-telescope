@@ -268,6 +268,7 @@ def _validate_leaf_link(
     error_cls,
     scope_error_cls=None,
     dir_error_cls=None,
+    pool_tool_links=None,
 ):
     """Follow a non-tool leaf link strictly within ``inputs`` / ``absent`` entries.
 
@@ -291,6 +292,10 @@ def _validate_leaf_link(
             raise error_cls("leaf symlink target must be a regular file or explicitly absent")
         if name in tool_links:
             raise error_cls("leaf symlink target cannot traverse a frozen tool link")
+        if pool_tool_links and name in pool_tool_links:
+            if text != pool_tool_links[name]["target"]:
+                raise error_cls("frozen tool link disagrees with its admitted binding")
+            raise scope_error_cls("project link requires its selected frozen tool")
         if name in seen or len(seen) >= 64:
             raise error_cls("cyclic or overly deep leaf symlink chain")
         if not text or "\x00" in text or Path(text).is_absolute():
@@ -311,9 +316,10 @@ def _validate_leaf_link(
         name = target
 
 
-def _admit_entries(root, pool):
+def _admit_entries(root, pool, *, lock_paths=()):
     """Capture each pool member's kind and raw link text once without following links."""
     admitted = {}
+    deferred = set(pool.tool_links) | set(lock_paths)
     for name in pool.inputs:
         try:
             with parent_fd(root, name) as (directory, leaf):
@@ -321,6 +327,10 @@ def _admit_entries(root, pool):
                 kind = _stat_kind(metadata)
                 target = os.readlink(leaf, dir_fd=directory) if kind == "symlink" else None
         except OSError as exc:
+            if name in deferred:
+                # Defer missing or unstatable frozen-tool locks and links to their
+                # canonical validators (tool_capture._pins / _validate_scope_records).
+                continue
             raise InfrastructureError("cannot verify declared input during admission") from exc
         admitted[name] = (kind, target)
     for name in pool.absent:
@@ -343,11 +353,11 @@ def _admit_conftests(root, files):
     return frozenset(found)
 
 
-def _validate_pool_links(pool, admitted_entries):
+def _validate_pool_links(pool, admitted_entries, *, lock_paths=()):
     """Reject initially undeclared non-tool leaf-link targets across mixed or scoped files."""
     inputs, absent = set(pool.inputs), set(pool.absent)
     for name in pool.inputs:
-        if name in pool.tool_links:
+        if name in pool.tool_links or name in lock_paths:
             continue
         if admitted_entries[name][0] == "symlink":
             _validate_leaf_link(
@@ -504,6 +514,8 @@ class StaticDiscovery:
         inputs, absent = set(pool.inputs), set(pool.absent)
         for origin in pool.inputs:
             if not origin.endswith(".py") or origin in pool.tool_links:
+                continue
+            if entries is not None and origin not in entries:
                 continue
             try:
                 name = follow_source(origin, entry, inputs, absent, pool.tool_links)
@@ -1252,7 +1264,6 @@ def load(
                 tools=sorted(selected_tools),
                 tool_links=tool_context.project_links(tools, sorted(selected_tools)),
             )
-            validate_scope(root, collection)
             collections.append(collection)
         pool = (
             Unit(
@@ -1267,10 +1278,28 @@ def load(
             if pool_inputs
             else None
         )
-        admitted_entries = _admit_entries(root, pool) if pool is not None else {}
+        lock_paths = (
+            {row["path"] for name in pool_tools for row in tools[name].document["locks"]}
+            if pool is not None
+            else set()
+        )
+        admitted_entries = (
+            _admit_entries(root, pool, lock_paths=lock_paths) if pool is not None else {}
+        )
         admitted_conftests = _admit_conftests(root, pool_files) if pool is not None else frozenset()
         if pool is not None:
-            _validate_pool_links(pool, admitted_entries)
+            for collection in collections:
+                if collection is not None:
+                    _validate_scope_records(
+                        root,
+                        collection,
+                        admitted_entries,
+                        admitted_conftests,
+                        frozen=False,
+                        lock_paths=lock_paths,
+                        pool_tool_links=pool.tool_links,
+                    )
+            _validate_pool_links(pool, admitted_entries, lock_paths=lock_paths)
         # Every scoped view is a subset of the pool, so run parses nothing plan has not bounded.
         scans = {} if pool is None else discovery.pool(pool, entries=admitted_entries)
         for scan in scans.values():
@@ -1367,12 +1396,15 @@ def scoped_item(manifest, item):
     return any(scoping(row) for row in mod_rows)
 
 
-def _validate_scope_records(project, unit, records, admitted_conftests, *, frozen):
-    """Validate a case unit against admitted or frozen records without reading live paths."""
+def _validate_scope_records(
+    project, unit, records, admitted_conftests, *, frozen, lock_paths=(), pool_tool_links=None
+):
+    """Validate a case or collection unit against admitted/frozen records without live reads."""
     from .tool_context import validate_environment, validate_project_link_target
 
     validate_environment(unit.env, unit.tools)
     inputs, absent = set(unit.inputs), set(unit.absent)
+    known_tool_links = unit.tool_links if pool_tool_links is None else pool_tool_links
     for test in unit.tests:
         parent = posixpath.dirname(test)
         while True:
@@ -1392,10 +1424,18 @@ def _validate_scope_records(project, unit, records, admitted_conftests, *, froze
         return value
 
     for name in unit.inputs:
-        kind, target = entry(name)
         if name in unit.tool_links:
+            if name not in records:
+                if frozen:
+                    raise InfrastructureError(
+                        "case scope was not part of the frozen discovery union"
+                    )
+                raise DeclarationError("cannot verify the declared frozen-tool project link")
+            kind, target = entry(name)
             if kind != "symlink":
-                raise InfrastructureError("frozen tool link record is not a symlink")
+                if frozen:
+                    raise InfrastructureError("frozen tool link record is not a symlink")
+                raise DeclarationError("frozen-tool project link differs from its declaration")
             if frozen:
                 try:
                     validate_project_link_target(project, unit.tool_links[name], target)
@@ -1406,6 +1446,22 @@ def _validate_scope_records(project, unit, records, admitted_conftests, *, froze
             else:
                 validate_project_link_target(project, unit.tool_links[name], target)
             continue
+        if name in known_tool_links:
+            if name not in records:
+                if frozen:
+                    raise InfrastructureError(
+                        "case scope was not part of the frozen discovery union"
+                    )
+                raise DeclarationError("cannot verify the declared frozen-tool project link")
+            kind, target = entry(name)
+            if frozen and (kind != "symlink" or target != known_tool_links[name]["target"]):
+                raise InfrastructureError("frozen tool link disagrees with its admitted binding")
+            if not frozen and kind != "symlink":
+                raise DeclarationError("frozen-tool project link differs from its declaration")
+            raise DeclarationError("project link requires its selected frozen tool")
+        if not frozen and name in lock_paths:
+            continue
+        kind, _ = entry(name)
         if kind == "symlink":
             _validate_leaf_link(
                 name,
@@ -1418,6 +1474,7 @@ def _validate_scope_records(project, unit, records, admitted_conftests, *, froze
                 dir_error_cls=InfrastructureError
                 if frozen
                 else lambda message: UnsupportedCapability("project:links", message),
+                pool_tool_links=known_tool_links,
             )
 
 
@@ -1463,12 +1520,17 @@ def case_unit(manifest, item, suite, *, records=None):
         tools=sorted(selected_tools),
         tool_links=tool_context.project_links(manifest.tools, sorted(selected_tools)),
     )
+    lock_paths = {
+        row["path"] for name in selected_tools for row in manifest.tools[name].document["locks"]
+    }
     _validate_scope_records(
         manifest.root,
         unit,
         manifest.admitted_entries if records is None else records,
         manifest.admitted_conftests,
         frozen=records is not None,
+        lock_paths=lock_paths,
+        pool_tool_links=manifest.pool.tool_links if manifest.pool is not None else {},
     )
     return unit
 
@@ -1496,6 +1558,8 @@ def snapshot(manifest, unit, destination):
                         if admitted[0] == "symlink" or kind == "symlink"
                         else "declared input changed type after initial admission"
                     )
+                if bound is not None and kind != "symlink":
+                    raise InfrastructureError("frozen tool link changed after initial admission")
                 if kind == "symlink":
                     text = os.readlink(leaf, dir_fd=directory)
                     if bound is not None:

@@ -43,7 +43,9 @@ def _single_item(manifest, filename):
     assert rows
     from pytest_telescope.result import owner_identity
 
-    owners = sorted({owner_identity(row["file"], row["owner"]) for row in rows})
+    owners = sorted(
+        {owner_identity(filename, []), *(owner_identity(row["file"], row["owner"]) for row in rows)}
+    )
     return {
         "case_id": "0" * 64,
         "file": filename,
@@ -574,3 +576,192 @@ def test_consumer():
     )
     with pytest.raises(DeclarationError):
         controller.run(project.root, explain=True, timeout=20)
+
+
+def test_missing_or_symlink_ancestored_tool_lock_preserves_initial_errors(tmp_path):
+    project = ToolProject(tmp_path / "project", tmp_path / "owned-tools")
+    project.add_tree("frontend", preserve=True, files={"data.txt": "tool-data\n"})
+    project.pin_lock("frontend", path="locks/frontend.lock", content="lock\n")
+    project.module(
+        "test_tool.py",
+        """import pytest
+pytestmark = pytest.mark.telescope(tools=["frontend"])
+def test_consumer():
+    pass
+""",
+    )
+    # Missing lock file must raise DeclarationError from tool_capture, not InfrastructureError in load().
+    (project.root / "locks/frontend.lock").unlink()
+    assert load(project.root).pool is not None
+    with pytest.raises(DeclarationError, match="a declared frozen-tool lock is missing"):
+        controller.run(project.root, explain=True, timeout=20)
+
+    # Symlink-ancestored lock file must not be preempted by load()'s admission error.
+    real_locks = project.root / "real_locks"
+    real_locks.mkdir()
+    (real_locks / "frontend.lock").write_text("lock\n")
+    (project.root / "locks").rmdir()
+    (project.root / "locks").symlink_to("real_locks", target_is_directory=True)
+    assert load(project.root).pool is not None
+    report = controller.run(project.root, explain=True, timeout=20)
+    assert report["status"] == "infrastructure_error", report
+    assert report["collection"]["reason"] == "cannot read a declared frozen-tool lock"
+
+
+@pytest.mark.parametrize("link_state", ["missing", "directory", "file"])
+def test_mixed_file_invalid_tool_link_preserves_declaration_error(tmp_path, link_state):
+    project = ToolProject(tmp_path / "project", tmp_path / "owned-tools")
+    project.add_tree("frontend", preserve=True, files={"data.txt": "tool-data\n"})
+    project.bind_link("frontend", path="tool_link")
+    project.module(
+        "test_mixed.py",
+        """import pytest
+def test_ordinary():
+    pass
+@pytest.mark.telescope(tools=["frontend"])
+def test_consumer():
+    pass
+""",
+    )
+    link = project.root / "tool_link"
+    link.unlink()
+    if link_state == "directory":
+        link.mkdir()
+    elif link_state == "file":
+        link.write_text("not a link\n")
+
+    manifest = load(project.root)
+    item = _single_item(manifest, "tests/test_mixed.py")
+    expected = (
+        "cannot verify the declared frozen-tool project link"
+        if link_state == "missing"
+        else "frozen-tool project link differs from its declaration"
+    )
+    with pytest.raises(DeclarationError, match=expected):
+        case_unit(manifest, item, manifest.suites[0])
+    with pytest.raises(DeclarationError, match=expected):
+        controller.run(project.root, explain=True, timeout=20)
+
+
+@pytest.mark.parametrize("other_kind", ["mixed", "wholly_scoped"])
+def test_unselected_absolute_tool_link_in_pool_raises_declaration_error(tmp_path, other_kind):
+    project = ToolProject(tmp_path / "project", tmp_path / "owned-tools")
+    project.add_tree("frontend", preserve=True, files={"data.txt": "tool-data\n"})
+    project.bind_link("frontend", path="tool_link")
+    project.module(
+        "test_consumer.py",
+        """import pytest
+pytestmark = pytest.mark.telescope(tools=["frontend"])
+def test_consumer():
+    pass
+""",
+    )
+    if other_kind == "mixed":
+        project.module(
+            "test_other.py",
+            """import pytest
+def test_ordinary():
+    pass
+@pytest.mark.telescope(inputs=["tool_link"])
+def test_other():
+    pass
+""",
+        )
+    else:
+        project.module(
+            "test_other.py",
+            """import pytest
+pytestmark = pytest.mark.telescope(inputs=["tool_link"])
+def test_other():
+    pass
+""",
+        )
+    with pytest.raises(
+        DeclarationError, match="project link requires its selected frozen tool"
+    ) as exc:
+        controller.run(project.root, explain=True, timeout=20)
+    assert exc.value.accounting is not None
+
+
+def test_wholly_scoped_omitting_intermediate_symlink_hop_in_pool_raises_declaration_error(tmp_path):
+    # Two separate suites sharing one pool: suite "a" omits intermediate hop2.py
+    # while suite "b" includes it, so suite "a"'s collection validation must catch it.
+    root = tmp_path / "project"
+    put(
+        root,
+        "pyproject.toml",
+        "[tool.pytest_telescope]\n"
+        "[tool.pytest_telescope.dependency_graph]\nenabled = false\n"
+        '[tool.pytest_telescope.suites.a]\nroot = "a"\ncwd = "a"\ntest_roots = ["a"]\nconfig = "a/pytest.ini"\n'
+        '[tool.pytest_telescope.suites.b]\nroot = "b"\ncwd = "b"\ntest_roots = ["b"]\nconfig = "b/pytest.ini"\n',
+    )
+    put(root, "a/pytest.ini", "[pytest]\n")
+    put(root, "b/pytest.ini", "[pytest]\n")
+    put(root, "real.py", "VALUE = 1\n")
+    (root / "hop2.py").symlink_to("real.py")
+    (root / "hop1.py").symlink_to("hop2.py")
+    put(
+        root,
+        "a/test_a.py",
+        'import pytest\npytestmark = pytest.mark.telescope(inputs=["hop1.py", "real.py"])\n'
+        "def test_a(): pass\n",
+    )
+    put(
+        root,
+        "b/test_b.py",
+        'import pytest\npytestmark = pytest.mark.telescope(inputs=["hop2.py", "real.py"])\n'
+        "def test_b(): pass\n",
+    )
+    with pytest.raises(DeclarationError, match="target"):
+        load(root)
+
+
+def test_single_suite_case_omitting_intermediate_symlink_hop_raises_declaration_error(tmp_path):
+    root = tmp_path / "project"
+    put(
+        root,
+        "pyproject.toml",
+        '[tool.pytest_telescope]\ntest_roots = ["."]\n'
+        "[tool.pytest_telescope.dependency_graph]\nenabled = false\n",
+    )
+    put(root, "real.py", "VALUE = 1\n")
+    (root / "hop2.py").symlink_to("real.py")
+    (root / "hop1.py").symlink_to("hop2.py")
+    put(
+        root,
+        "test_a.py",
+        'import pytest\npytestmark = pytest.mark.telescope(inputs=["hop1.py", "real.py"])\n'
+        "def test_a(): pass\n",
+    )
+    put(
+        root,
+        "test_b.py",
+        'import pytest\npytestmark = pytest.mark.telescope(inputs=["hop2.py", "real.py"])\n'
+        "def test_b(): pass\n",
+    )
+    with pytest.raises(DeclarationError, match="target"):
+        controller.run(root, explain=True, timeout=20)
+
+
+@pytest.mark.parametrize("replacement", ["directory", "file"])
+def test_direct_snapshot_rejects_tool_link_replaced_by_non_symlink(tmp_path, replacement):
+    project = ToolProject(tmp_path / "project", tmp_path / "owned-tools")
+    project.add_tree("frontend", preserve=True, files={"data.txt": "tool-data\n"})
+    project.bind_link("frontend", path="tool_link")
+    project.module(
+        "test_tool.py",
+        """import pytest
+pytestmark = pytest.mark.telescope(tools=["frontend"])
+def test_consumer():
+    pass
+""",
+    )
+    manifest = load(project.root)
+    link = project.root / "tool_link"
+    link.unlink()
+    if replacement == "directory":
+        link.mkdir()
+    else:
+        link.write_text("not a link\n")
+    with pytest.raises(InfrastructureError, match="tool link"):
+        snapshot(manifest, manifest.pool, tmp_path / "frozen")
