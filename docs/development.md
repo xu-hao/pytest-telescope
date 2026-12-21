@@ -410,6 +410,33 @@ Bubblewrap on the same workload.
 
 Run the gate again for each candidate change.
 
+## Portable overflow checks
+
+`.agcoord/overflow.json` and `.agcoord/Dockerfile` declare the container toolchain for
+overflow execution: Python 3.12 with `git`, `bubblewrap`, the `pyproject.toml` runtime
+and `dev` dependencies, and `pytest==9.2.0` installed in `/opt/venv`. The Docker build
+copies only `pyproject.toml` so the image layer stays minimal and rebuilds only when
+dependencies change.
+
+`agcoord.toml` leaves `[run]` eligible for overflow while keeping `[gate]
+no_overflow = true`.
+
+- **Portable in a non-privileged overflow container** (no `--no-overflow` needed):
+  `ruff check .`, `ruff format --check .`, `python -m build`, `twine check --strict`,
+  strict Sphinx `dirhtml` builds (`sphinx -n -W --keep-going -b dirhtml docs <site>`),
+  and unit/protocol tests that do not launch Bubblewrap (pass `PYTHONPATH=src` if the
+  package is not installed in `/opt/venv`).
+- **Host-bound (require `--no-overflow` or a pool advertising the `userns` capability)**:
+  the full gate (`scripts/check.py`, which runs real Bubblewrap functional tests and
+  verifies the installed wheel) and functional suites that launch real `bwrap`
+  (`tests/test_adopted_children.py`, `tests/test_batching.py`,
+  `tests/test_benchmark_workload.py`, `tests/test_bubblewrap_view.py`,
+  `tests/test_cache_concurrency.py`, `tests/test_case_markers.py`,
+  `tests/test_frozen_tool_startup_request.py`, `tests/test_isolated_child_imports.py`,
+  `tests/test_location_blind_view.py`, `tests/test_one_path_view.py`,
+  `tests/test_scoped_execution.py`, `tests/test_structural_override.py`, and
+  `tests/test_worker_contract.py`).
+
 ## Unimplemented designs
 
 The [frozen Git checkout design](design-frozen-git.md) records the rules for a feature
