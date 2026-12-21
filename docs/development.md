@@ -410,6 +410,43 @@ Bubblewrap on the same workload.
 
 Run the gate again for each candidate change.
 
+## Portable overflow checks
+
+`.agcoord/overflow.json`, `.agcoord/Dockerfile`, and `.dockerignore` declare the container
+toolchain for overflow execution: Python 3.12 (`python:3.12-slim`) with `git`,
+`bubblewrap`, the `pyproject.toml` runtime and `dev` dependencies, and `pytest==9.2.0`
+installed in `/opt/venv`. `.dockerignore` restricts the build context to
+`.agcoord/Dockerfile` and `pyproject.toml` so non-BuildKit Docker and Podman never send
+`.git/`, `.venv/`, build outputs, or local files.
+
+`agcoord.toml` leaves `[run]` eligible for overflow while keeping `[gate]
+no_overflow = true`.
+
+- **Portable in a non-privileged overflow container** (no `--no-overflow` needed):
+  `ruff check .`, `ruff format --check .`, `python -m build --no-isolation`,
+  `twine check --strict`, strict Sphinx `dirhtml` builds
+  (`python -m sphinx -n -W --keep-going -b dirhtml docs <site>`),
+  `python -m unittest discover -s benchmarks -p 'test_*.py'`, and the 46 pure
+  unit/protocol `tests/test_*.py` modules that do not launch real `bwrap` (run
+  `pip install --no-deps --no-build-isolation -e .` first, since tests query package
+  metadata via `importlib.metadata`).
+- **Require `exec` `/tmp` (or `--no-overflow`)**: `tests/test_workflow_gate_preflight.py`,
+  `tests/test_cache_contract.py::test_unavailable_sandbox_reports_unknown_inventory_after_bounded_retry`,
+  and `tests/test_routing.py::test_scoped_cases_refuse_before_any_test_runs_without_usable_bubblewrap[False]`
+  execute stub scripts inside `tmp_path`, so they fail when the container mounts `/tmp`
+  with `noexec`.
+- **Host-bound — strictly `--no-overflow`**: the full gate (`scripts/check.py`) calls
+  `gate.source_identity()`, which reads `.git` (omitted from overflow source layers), so
+  it requires `--no-overflow` even on a `userns`-capable pool.
+- **Host-bound — require `--no-overflow` or a `userns`-capable pool**: functional suites
+  that launch real `bwrap` (roughly 79 of the 127 `tests/test_*.py` modules in an
+  unprivileged container with `exec` `/tmp`, including `test_fixture_guard_*.py`,
+  `test_frozen_tool_*.py` other than `test_frozen_tool_startup_request.py`,
+  `test_helper_*.py`, and `test_routing.py::test_configured_workers_appear_in_plan_and_report`).
+  `tests/test_frozen_tool_worker_configuration.py` also expects Tcl/Tk shared libraries
+  (`libtk8.6.so`/`libtcl8.6.so`) for CPython's `_tkinter` extension, which are not
+  installed in `python:3.12-slim`.
+
 ## Unimplemented designs
 
 The [frozen Git checkout design](design-frozen-git.md) records the rules for a feature

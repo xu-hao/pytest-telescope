@@ -9,8 +9,6 @@ tmpfs = "4G"
 tmpfs_inodes = 262144
 
 [run]
-no_overflow = true
-
 [run.resources]
 cpu = { default = 4 }
 memory = { type = "bytes", default = "8G" }

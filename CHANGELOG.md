@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **Declare AGCoord overflow toolchain image.** Added `.agcoord/overflow.json`,
+  `.agcoord/Dockerfile` (Python 3.12, `git`, `bubblewrap`, `pyproject.toml` runtime and
+  `dev` dependencies, and `pytest==9.2.0` installed from `pyproject.toml` alone without
+  copying the repository), and `.dockerignore` (restricting the build context to
+  `.agcoord/Dockerfile` and `pyproject.toml`). Removed `no_overflow = true` from `[run]`
+  in `agcoord.toml` so portable checks can overflow, while keeping `[gate]
+  no_overflow = true` for the full gate. Documented portable vs host-bound suites in
+  `docs/development.md`.
+
 ## 0.4.0
 
 ### Breaking changes
