@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **`run` reports live group progress.** `python -m pytest_telescope run` and
+  `pytest --telescope` write a line such as `pytest-telescope: [34/87 39%] group executed`
+  to standard error as each group finishes, whether its result was reused or its session
+  ran. Lines are flushed at once, so a redirected log shows how far a long run has got. The
+  JSON result on standard output, its order and the exit statuses are unchanged. A script
+  that merges both streams (`2>&1`) before parsing the JSON must now read standard output
+  alone. See [live group progress](docs/execution-contract.md#live-group-progress). (#208)
+
 ## 0.5.0
 
 ### Breaking changes

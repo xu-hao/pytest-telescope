@@ -2,6 +2,7 @@
 
 import os
 import sys
+from contextlib import nullcontext
 
 import pytest
 
@@ -47,7 +48,11 @@ def pytest_load_initial_conftests(early_config: pytest.Config) -> None:
         from pytest_telescope.controller import main
 
         forwarded = [arg for arg in early_config.invocation_params.args if arg != "--telescope"]
-        raise SystemExit(main(["run", "--", *forwarded]))
+        # Pytest already captures output here and would hold live progress until exit.
+        capture = early_config.pluginmanager.getplugin("capturemanager")
+        with capture.global_and_fixture_disabled() if capture else nullcontext():
+            status = main(["run", "--", *forwarded])
+        raise SystemExit(status)
     if options.telescope_plan:
         try:
             text = render_plan(*build_plan(early_config.invocation_params.dir))

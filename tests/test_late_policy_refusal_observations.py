@@ -257,7 +257,10 @@ def test_cli_late_ordinary_refusal_preserves_actual_worker_evidence(tmp_path):
     assert frame["declaration_error"] is True and frame["exit_code"] == 4
     assert not frame["complete"] and not frame["inventory_complete"] and frame["dispatch_started"]
     member(frame)
-    report = json.loads(output)
+    # The capture merges both streams: the finished session's progress line, then the report.
+    progress, _, stdout = output.partition(b"\n")
+    assert progress.startswith(b"pytest-telescope: [1/1 100%] group ")
+    report = json.loads(stdout)
     assert str(project.root).encode() not in output and b"TELESCOPE_RESULT" not in output
     retained(report, frame, ordinary_route=True)
     assert not cache_bytes(project.root)

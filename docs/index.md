@@ -318,7 +318,9 @@ python -m pytest_telescope run --explain -- -q
 Every run executes the selected ordinary cases in one fresh pytest session per suite.
 Scoped cases use a cached result when they can and run in a sandbox when they cannot.
 The summary's `route_counts` field breaks down the executed and reused counts for the
-ordinary and scoped routes.
+ordinary and scoped routes. While the run is in progress, standard error shows how many
+groups have finished, for example `[34/87 39%]`; see
+[live group progress](execution-contract.md#live-group-progress).
 
 ## Use it in CI
 

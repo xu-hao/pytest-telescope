@@ -52,6 +52,14 @@ class Accounting(unittest.TestCase):
         self.assertGreaterEqual(measured["cpu_seconds"], 0.25)
         self.assertGreaterEqual(measured["wall_seconds"], 0.25)
 
+    def test_progress_on_stderr_stays_out_of_the_parsed_report(self):
+        script = "import sys\nprint('progress', file=sys.stderr)\nprint('{}')\n"
+        with tempfile.TemporaryDirectory() as directory:
+            stdout_path = Path(directory, "series.out")
+            run.measure_tree([sys.executable, "-c", script], directory, stdout_path)
+            self.assertEqual(stdout_path.read_text(), "{}\n")
+            self.assertEqual(Path(directory, "series.err").read_text(), "progress\n")
+
     def test_wall_time_ends_when_the_invocation_exits_not_at_a_later_poll(self):
         # A timed wait polls on a 50 ms cap, so it would end the interval up to 50 ms late.
         # The sleeps spread the exits over most of one poll period, so no phase hides that.

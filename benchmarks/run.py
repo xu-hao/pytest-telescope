@@ -84,18 +84,22 @@ def own_cgroup_usage():
 
 
 def measure_tree(arguments, cwd, stdout_path):
-    """Wall time and the CPU of the whole waited-for process tree of one invocation."""
+    """Wall time and the CPU of the whole waited-for process tree of one invocation.
+
+    Standard error, where `run` reports progress, goes to a sibling `.err` file so that
+    `stdout_path` holds the JSON report alone.
+    """
     before = resource.getrusage(resource.RUSAGE_CHILDREN)
     cgroup_before = own_cgroup_usage()
     started = time.perf_counter()
     expired = threading.Event()
-    with open(stdout_path, "wb") as stdout:
+    with open(stdout_path, "wb") as stdout, open(stdout_path.with_suffix(".err"), "wb") as stderr:
         with subprocess.Popen(
             arguments,
             cwd=cwd,
             stdin=subprocess.DEVNULL,
             stdout=stdout,
-            stderr=subprocess.STDOUT,
+            stderr=stderr,
         ) as process:
 
             def enforce_deadline():
