@@ -618,6 +618,41 @@ successful scoped collection cache records. Selected rows have `outcome: "not-ru
 `no_tests` for an empty one. Collection failure and infrastructure/refusal statuses
 retain their usual exit codes. See [collection-only accounting](result-schema.md#collection-only-accounting).
 
+### Live group progress
+
+While groups run, `run` and `pytest --telescope` write one line to standard error as each
+[group](result-schema.md#complete-and-incomplete-run-inventories) finishes, whether its
+result was reused or its session ran:
+
+```text
+pytest-telescope: [34/87 39%] group reused
+pytest-telescope: [35/87 40%] group executed
+```
+
+The line gives the number of finished groups, the total number of groups, the percentage
+rounded down, and the group's `outcome` from the result. The total counts one group per
+ordinary suite session and one per scoped case or, in batch mode, per batch. Each line is
+flushed at once, so it is visible immediately when standard error is a file or a pipe.
+
+- The total is known only after every suite has been collected. When the run may contain
+  scoped cases, the groups of ordinary sessions, which run before that point, are
+  therefore reported together as soon as the total is known. If such a run stops before
+  then, for example because a later collection fails, its finished ordinary groups get no
+  progress line; the JSON result still accounts for them. A wholly ordinary run reports
+  each suite's session as it ends.
+- Local cache hits are reported before the remaining groups start. Those then appear in
+  the order they finish, which can vary between runs when `workers` is above 1.
+- Groups that a stopped run cancelled or never started get no line, so such a run ends
+  below 100%. `--collect-only` runs no groups and prints no progress.
+
+Progress is informational: use the JSON result for decisions. Standard output still holds
+only that result, so redirect the two streams separately
+(`run > result.json 2> progress.log`) if a program reads it. Progress changes no result
+field, row order, cache key or exit status, and a closed or unwritable standard error
+only ends the progress lines. `controller.run` prints none.
+
+### Selection and options
+
 Use discovered test-file paths with optional `::node` selectors, `-k EXPRESSION`, or `-m
 EXPRESSION` to select cases. The accepted pytest options are:
 

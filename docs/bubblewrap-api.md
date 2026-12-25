@@ -97,6 +97,10 @@ Exit statuses: 0 passed, 1 test failure, 3 infrastructure failure,
 4 declaration error or unsupported capability,
 5 no selected cases.
 
+Each command prints its JSON to standard output. `run` and `pytest --telescope` also write
+a [live progress line](execution-contract.md#live-group-progress), such as
+`pytest-telescope: [34/87 39%] group executed`, to standard error as each group finishes.
+
 ## Configuration
 
 ```toml

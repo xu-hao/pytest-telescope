@@ -4,11 +4,13 @@ import argparse
 import contextlib
 import hashlib
 import heapq
+import io
 import math
 import posixpath
 import re
 import shutil
 import stat
+import sys
 from importlib.metadata import version
 
 try:
@@ -809,7 +811,13 @@ def execute(
     result_store=None,
     rootfs=None,
     rootfs_python=None,
+    on_group=None,
 ):
+    """The structured result and its output limit.
+
+    `on_group(completed, total, outcome)` is called on the calling thread as each routed
+    group finishes, reused or run. It observes the run and never changes its result.
+    """
     import queue
     import threading
     from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
@@ -924,6 +932,14 @@ def execute(
     progress = dict(
         grouping_complete=False, published=False, setup=None, scoped_rows=False, parked=0
     )
+    finished_groups = 0
+    # Scoped groups are counted only once every case is grouped, so a run that may have
+    # some does not know its total before then.
+    total_groups = (
+        None
+        if manifest.scope_possible
+        else sum(bool(manifest.ordinary_files[suite.name]) for suite, _ in configured)
+    )
     guard_state = {"admitted": False, "conditions": []}
 
     def observation(suite, route):
@@ -933,6 +949,13 @@ def execute(
 
     def stop(outcome, reason, failures=()):
         collection.update(outcome=outcome, reason=reason, failures=list(failures))
+
+    def group_finished(group):
+        nonlocal finished_groups
+        if on_group is None or total_groups is None or group["stop_reason"] == "cancelled":
+            return
+        finished_groups += 1
+        on_group(finished_groups, total_groups, group["outcome"])
 
     def session_started():
         if progress["setup"] is None:
@@ -1196,6 +1219,7 @@ def execute(
                 results.append(unit)
             if group is not None:
                 groups.append(group)
+                group_finished(group)
             row.update(
                 outcome="failed" if result["declaration_error"] else "executed",
                 collected=len(result["items"]),
@@ -1775,6 +1799,7 @@ def execute(
                     collected_clean = True
                     return summary(), manifest.max_output_bytes
                 jobs = []
+                ordinary_groups = list(groups)
                 for candidate in candidates:
                     candidate["group_index"] = len(groups)
                     projected, group = project_result(candidate, None, mode)
@@ -1782,6 +1807,9 @@ def execute(
                     for index, row in projected:
                         results[index] = row
                 progress["grouping_complete"] = True
+                total_groups = len(groups)
+                for group in ordinary_groups:
+                    group_finished(group)
                 record_kind = (
                     "guarded-batch"
                     if fixture_guard
@@ -1819,6 +1847,7 @@ def execute(
                         groups[candidate["group_index"]] = group
                         for index, row in projected:
                             results[index] = row
+                        group_finished(group)
 
                 def execute_job(job):
                     item, unit, suite = job["item"], job["unit"], job["suite"]
@@ -1997,6 +2026,7 @@ def execute(
                             if fixture_guard
                             else "run stopped after owned cleanup failure or cancellation"
                         )
+                    group_finished(group)
 
                 active, cursor = {}, 0
                 executor = ThreadPoolExecutor(max_workers=concurrency)
@@ -2208,6 +2238,36 @@ def refusal_text(error, *, fixture_guard=None):
     return render_json(error_result(error, fixture_guard=fixture_guard), maximum)
 
 
+class GroupProgress:
+    """One unbuffered stderr line per finished group; stdout holds only the JSON result.
+
+    A line goes straight to the stream's descriptor. One that failed inside a buffered
+    stream would stay pending there, and the interpreter's flush at exit would fail again
+    and replace the exit status with 120.
+    """
+
+    def __init__(self):
+        self.stream = sys.stderr  # None when the caller closed descriptor 2.
+
+    def __call__(self, completed, total, outcome):
+        if self.stream is None:
+            return
+        percent = completed * 100 // total
+        line = f"pytest-telescope: [{completed}/{total} {percent}%] group {outcome}\n"
+        try:
+            try:
+                descriptor = self.stream.fileno()
+            except (AttributeError, io.UnsupportedOperation):
+                # An in-memory replacement has no descriptor and cannot fail at exit.
+                self.stream.write(line)
+            else:
+                os.write(descriptor, line.encode("ascii"))
+        except BlockingIOError:
+            pass  # A full nonblocking pipe loses this line; a later one may fit.
+        except (OSError, ValueError):
+            self.stream = None  # The reader is gone, the disk is full or it was closed.
+
+
 def main(argv=None):
     class Parser(argparse.ArgumentParser):
         def error(self, message):
@@ -2314,6 +2374,7 @@ def main(argv=None):
                 result_store=options.result_store,
                 rootfs=options.rootfs,
                 rootfs_python=options.rootfs_python,
+                on_group=GroupProgress(),
             )
             text = render_json(result, maximum)
         print(text)
