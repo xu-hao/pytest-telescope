@@ -636,8 +636,10 @@ flushed at once, so it is visible immediately when standard error is a file or a
 
 - The total is known only after every suite has been collected. When the run may contain
   scoped cases, the groups of ordinary sessions, which run before that point, are
-  therefore reported together as soon as the total is known. A wholly ordinary run
-  reports each suite's session as it ends.
+  therefore reported together as soon as the total is known. If such a run stops before
+  then, for example because a later collection fails, its finished ordinary groups get no
+  progress line; the JSON result still accounts for them. A wholly ordinary run reports
+  each suite's session as it ends.
 - Local cache hits are reported before the remaining groups start. Those then appear in
   the order they finish, which can vary between runs when `workers` is above 1.
 - Groups that a stopped run cancelled or never started get no line, so such a run ends

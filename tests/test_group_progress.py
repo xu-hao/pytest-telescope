@@ -19,7 +19,7 @@ from pathlib import Path
 
 import pytest
 
-from pytest_telescope import controller
+from pytest_telescope import controller, sandbox
 
 LINE = re.compile(r"pytest-telescope: \[(\d+)/(\d+) (\d+)%\] group (\w+)")
 
@@ -33,7 +33,11 @@ def parse(text):
 
 @contextlib.contextmanager
 def released_by(path, expected):
-    """Serve one loopback connection, answered only once `expected` is in the log."""
+    """Serve one loopback connection, answered only once `expected` is in the log.
+
+    `seen` records it only when the waiting test confirms the answer: a line that appears
+    after that test gave up, such as one released at exit, was not live.
+    """
     with socket.create_server(("127.0.0.1", 0)) as server:
         seen, finished = [], threading.Event()
         server.settimeout(0.1)
@@ -47,8 +51,11 @@ def released_by(path, expected):
                 with connection:
                     while not finished.is_set():
                         if path.exists() and expected in path.read_text():
-                            seen.append(expected)
-                            connection.sendall(b"go")
+                            with contextlib.suppress(OSError):
+                                connection.sendall(b"go")
+                                connection.settimeout(10)
+                                if connection.recv(2) == b"ok":
+                                    seen.append(expected)
                             return
                         time.sleep(0.02)
 
@@ -70,6 +77,7 @@ def waiting_test(port, *, decorator=""):
         f"    with socket.create_connection(('127.0.0.1', {port}), timeout=20) as link:\n"
         "        link.settimeout(20)\n"
         "        assert link.recv(2) == b'go'\n"
+        "        link.sendall(b'ok')\n"
     )
 
 
@@ -104,6 +112,11 @@ def ordinary_suites(root, tests):
     (root / "pyproject.toml").write_text(text)
 
 
+COMMANDS = pytest.mark.parametrize(
+    "command",
+    [("pytest_telescope", "run"), ("pytest", "--telescope")],
+    ids=["cli", "pytest-adapter"],
+)
 PASSES = "def test_passes(): pass\n"
 FAILS = "def test_fails(): assert False\n"
 
@@ -159,7 +172,8 @@ def test_scoped_and_ordinary_groups_stream_to_a_redirected_log(tmp_path):
         with log.open("w") as stream:
             code, stdout = cli(root, "pytest_telescope", "run", stderr=stream)
     report = json.loads(stdout)
-    assert (code, report["status"], seen) == (0, "passed", ["[2/3 66%]"]), report
+    assert seen == ["[2/3 66%]"]
+    assert (code, report["status"]) == (0, "passed"), report
     assert parse(log.read_text()) == [
         (1, 3, 33, "executed"),
         (2, 3, 66, "executed"),
@@ -176,31 +190,77 @@ def test_scoped_and_ordinary_groups_stream_to_a_redirected_log(tmp_path):
     ]
 
 
-@pytest.mark.parametrize(
-    "command",
-    [("pytest_telescope", "run"), ("pytest", "--telescope")],
-    ids=["cli", "pytest-adapter"],
-)
+@COMMANDS
 def test_ordinary_groups_stream_to_a_redirected_log(tmp_path, command):
     root, log = tmp_path / "project", tmp_path / "run.log"
     with released_by(log, "[1/2 50%]") as (port, seen):
         ordinary_suites(root, {"first": FAILS, "second": waiting_test(port)})
         with log.open("w") as stream:
             code, stdout = cli(root, *command, stderr=stream)
-    assert (code, json.loads(stdout)["status"], seen) == (1, "failed", ["[1/2 50%]"])
+    assert seen == ["[1/2 50%]"]
+    assert (code, json.loads(stdout)["status"]) == (1, "failed")
     assert parse(log.read_text()) == [(1, 2, 50, "failed"), (2, 2, 100, "executed")]
 
 
-def test_unwritable_stderr_changes_neither_result_nor_exit_status(tmp_path):
+@pytest.fixture(params=["broken-pipe", "full-device"])
+def unwritable(request):
+    if request.param == "full-device":
+        descriptor = os.open("/dev/full", os.O_WRONLY)
+    else:
+        reader, descriptor = os.pipe()
+        os.close(reader)
+    yield descriptor
+    os.close(descriptor)
+
+
+@COMMANDS
+def test_unwritable_stderr_changes_neither_result_nor_exit_status(tmp_path, unwritable, command):
     root = tmp_path / "project"
     ordinary_suites(root, {"first": PASSES, "second": PASSES})
-    reader, writer = os.pipe()
-    os.close(reader)
-    try:
-        code, stdout = cli(root, "pytest_telescope", "run", stderr=writer)
-    finally:
-        os.close(writer)
+    code, stdout = cli(root, *command, stderr=unwritable)
     assert (code, json.loads(stdout)["status"]) == (0, "passed")
 
+
+def test_closed_stderr_keeps_progress_out_of_stdout(tmp_path):
+    root = tmp_path / "project"
+    ordinary_suites(root, {"first": PASSES})
     code, stdout = cli(root, "pytest_telescope", "run", stderr=None, preexec_fn=lambda: os.close(2))
     assert (code, json.loads(stdout)["status"]) == (0, "passed")
+
+
+def test_full_nonblocking_pipe_drops_lines_without_ending_progress(monkeypatch):
+    reader, writer = os.pipe()
+    with open(reader, "rb", buffering=0) as source, open(writer, "w") as stream:
+        os.set_blocking(writer, False)
+        filled = 0
+        with contextlib.suppress(BlockingIOError):
+            while True:
+                filled += os.write(writer, b"x" * 4096)
+        monkeypatch.setattr(sys, "stderr", stream)
+        report = controller.GroupProgress()
+        report(1, 2, "executed")
+        while filled:
+            filled -= len(source.read(filled))
+        report(2, 2, "executed")
+        assert parse(source.read(4096).decode()) == [(2, 2, 100, "executed")]
+
+
+def test_cancelled_and_unstarted_groups_are_not_counted(machines, monkeypatch, capsys):
+    monkeypatch.chdir(machines("project", count=4))
+    passes = sandbox.execute
+
+    def execute(box, frozen, arguments, *args, **kwargs):
+        if kwargs["request"]["mode"] != "collection":
+            if arguments[-1].endswith("test_1.py"):
+                assert kwargs["cancellation"].wait(30)
+                raise sandbox.InvocationInterrupted("synthetic interruption")
+            if arguments[-1].endswith("test_2.py"):
+                raise sandbox.CleanupError("synthetic cleanup failure")
+        return passes(box, frozen, arguments, *args, **kwargs)
+
+    monkeypatch.setattr(sandbox, "execute", execute)
+    assert controller.main(["run", "--workers", "2"]) == 3
+    captured = capsys.readouterr()
+    groups = json.loads(captured.out)["groups"]
+    assert [group["stop_reason"] == "cancelled" for group in groups] == [False, True, False, True]
+    assert parse(captured.err) == [(1, 4, 25, "executed"), (2, 4, 50, "infrastructure_error")]

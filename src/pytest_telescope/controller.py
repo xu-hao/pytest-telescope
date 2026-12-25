@@ -4,6 +4,7 @@ import argparse
 import contextlib
 import hashlib
 import heapq
+import io
 import math
 import posixpath
 import re
@@ -2238,7 +2239,12 @@ def refusal_text(error, *, fixture_guard=None):
 
 
 class GroupProgress:
-    """One flushed stderr line per finished group; stdout holds only the JSON result."""
+    """One unbuffered stderr line per finished group; stdout holds only the JSON result.
+
+    A line goes straight to the stream's descriptor. One that failed inside a buffered
+    stream would stay pending there, and the interpreter's flush at exit would fail again
+    and replace the exit status with 120.
+    """
 
     def __init__(self):
         self.stream = sys.stderr  # None when the caller closed descriptor 2.
@@ -2247,24 +2253,19 @@ class GroupProgress:
         if self.stream is None:
             return
         percent = completed * 100 // total
+        line = f"pytest-telescope: [{completed}/{total} {percent}%] group {outcome}\n"
         try:
-            print(
-                f"pytest-telescope: [{completed}/{total} {percent}%] group {outcome}",
-                file=self.stream,
-                flush=True,
-            )
+            try:
+                descriptor = self.stream.fileno()
+            except (AttributeError, io.UnsupportedOperation):
+                # An in-memory replacement has no descriptor and cannot fail at exit.
+                self.stream.write(line)
+            else:
+                os.write(descriptor, line.encode("ascii"))
+        except BlockingIOError:
+            pass  # A full nonblocking pipe loses this line; a later one may fit.
         except (OSError, ValueError):
-            # The reader is gone or the log's disk is full. Progress must not change the
-            # run's outcome, and neither may the interpreter's flush of the unwritten
-            # line at exit, which would replace the exit status with 120.
-            stream, self.stream = self.stream, None
-            with contextlib.suppress(OSError, ValueError):
-                descriptor = stream.fileno()
-                null = os.open(os.devnull, os.O_WRONLY)
-                try:
-                    os.dup2(null, descriptor)
-                finally:
-                    os.close(null)
+            self.stream = None  # The reader is gone, the disk is full or it was closed.
 
 
 def main(argv=None):
