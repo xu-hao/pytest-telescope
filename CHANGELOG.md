@@ -1,16 +1,20 @@
 # Changelog
 
-## Unreleased
+## 0.6.0
 
 ### Added
 
 - **Agent plugin for Codex, Claude Code and Antigravity.** The repository now installs as
-  a plugin that ships a `pytest-telescope` skill for setting up result reuse, diagnosing
-  wide reruns and shaping module and test dependencies, and a short standing rule
+  a 3-host plugin (`plugin.json`, `.codex-plugin/plugin.json`, `.claude-plugin/plugin.json`
+  and `.antigravity-plugin/plugin.json`, plus marketplace catalogs) that ships
+  `skills/pytest-telescope/SKILL.md` for setting up result reuse, diagnosing wide reruns
+  and shaping module and test dependencies, and a short standing rule
   (`AGENTS.snippet.md`) that gardenia can add to a repository's or a workstation's agent
-  instructions. The plugin does not install the Python package. The full check runs
-  `scripts/check-plugins.py`, which keeps the plugin manifests at the package version and
-  checks the skill and the rule. See [agent skill and plugin](docs/skills.md). (#212)
+  instructions. The plugin provides agent guidance only and does not install the Python
+  package; the built wheel holds only `pytest_telescope`, while the source distribution
+  carries the plugin files. The full check runs `scripts/check-plugins.py`, which keeps
+  the plugin manifests at the package version and checks the skill, snippet and
+  distributions. See [agent skill and plugin](docs/skills.md). (#212)
 
 - **Declarative dependency-graph hygiene ratchets and blast-radius diagnostics.**
   Added `[tool.pytest_telescope.hygiene]` configuration, `python -m pytest_telescope check`
@@ -24,16 +28,28 @@
   `[[tool.pytest_telescope.hygiene.layers]]` (`max_files` and `forbid` with exact shortest
   BFS definition-level witness paths), reverse-reachability blast-radius ceilings
   (`max_blast_radius_files`, `max_blast_radius_fraction`, `blast_radius_overrides`), and
-  tightenable headroom reporting. Added the first-principles technical report in
+  tightenable headroom reporting over static AST imports and configured `edges`. Added the
+  first-principles technical report in
   [docs/dependency-hygiene.md](docs/dependency-hygiene.md). (#211)
 
 - **`run` reports live group progress.** `python -m pytest_telescope run` and
   `pytest --telescope` write a line such as `pytest-telescope: [34/87 39%] group executed`
-  to standard error as each group finishes, whether its result was reused or its session
-  ran. Lines are flushed at once, so a redirected log shows how far a long run has got. The
-  JSON result on standard output, its order and the exit statuses are unchanged. A script
-  that merges both streams (`2>&1`) before parsing the JSON must now read standard output
-  alone. See [live group progress](docs/execution-contract.md#live-group-progress). (#208)
+  directly to standard error as each group finishes, whether its result was reused or its
+  session ran, without leaving failed writes buffered in `sys.stderr` when standard error
+  is unwritable or full. Lines appear immediately in a redirected log so a long run shows
+  how far it has got. The JSON result on standard output, its order and the exit statuses
+  are unchanged. A script that merges both streams (`2>&1`) before parsing the JSON must
+  now read standard output alone. See
+  [live group progress](docs/execution-contract.md#live-group-progress). (#208)
+
+### Execution and cache rules
+
+- Sandbox view policy (`bubblewrap-view-v3`), scoped execution semantics, and
+  dependency-graph cache schemas (`dep-graph-summary-v3` and `dep-graph-snapshot-v2`) are
+  unchanged. Scoped result cache keys include the `pytest-telescope` package version and
+  controller digest, so scoped test results cached by 0.5.0 are not reused; the first run
+  after upgrading executes every scoped test again while reusing existing dependency-graph
+  AST summaries and snapshots.
 
 ## 0.5.0
 
