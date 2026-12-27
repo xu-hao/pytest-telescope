@@ -57,14 +57,14 @@ def test_functional_budget_completes_or_stops_before_dependent_harness(
     if functional_seconds <= 1200:
         gates.check.main()
         assert completed[-2:] == ["functional", "harness"]
-        assert clock[0] == functional_seconds + 7
+        assert clock[0] == functional_seconds + 8
     else:
         with pytest.raises(TimeoutError, match="virtual functional deadline"):
             gates.check.main()
         assert attempted[-1] == "functional"
         assert completed[-1] == "install"
         assert "harness" not in attempted
-        assert clock[0] == 1206
+        assert clock[0] == 1207
     result = json.loads((output / "gate-result.json").read_text())
     assert result["status"] == ("passed" if functional_seconds <= 1200 else "failed")
     assert (result["error"] is None) == (functional_seconds <= 1200)

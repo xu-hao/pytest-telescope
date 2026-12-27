@@ -67,6 +67,7 @@ def test_default_gate_needs_no_program_selection_or_profile_preparation(
         "format",
         "build",
         "metadata",
+        "plugins",
         "docs",
         "install",
         "functional",
@@ -76,6 +77,11 @@ def test_default_gate_needs_no_program_selection_or_profile_preparation(
     for name, arguments, options in stages:
         assert Path(options["env"]["TMPDIR"]).is_relative_to(scratch)
         assert options.get("timeout", 300) == (1200 if name == "functional" else 300)
+        if name == "plugins":
+            # The built distributions are checked along with the checkout payload.
+            assert any(argument.endswith("scripts/check-plugins.py") for argument in arguments)
+            assert arguments[arguments.index("--dist") + 1] == str(output / "dist")
+            assert "--no-native" not in arguments
         if name in {"functional", "harness"}:
             assert ("tests" if name == "functional" else "harness") in arguments
             assert "--binding" in arguments and "--binding-sha256" in arguments

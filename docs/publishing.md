@@ -37,7 +37,11 @@ are always required.
 
 Before each release:
 
-1. Verify the MIT license text, package metadata, README rendering, source, wheel,
+1. Set the new version in `pyproject.toml` and in every [agent plugin](skills.md)
+   manifest: `plugin.json`, `.claude-plugin/plugin.json`, `.codex-plugin/plugin.json` and
+   `.antigravity-plugin/plugin.json`. The full check fails when they differ, and hosts
+   that install the plugin from releases expect the tag and the manifests to agree.
+   Verify the MIT license text, package metadata, README rendering, source, wheel,
    sdist, and qualification results. Full qualification uses the default
    `--functional-profile all`, including supported fixture-guard positives and complete
    selected/deselected membership evidence. An explicit `core` compatibility result is

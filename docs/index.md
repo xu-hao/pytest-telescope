@@ -93,6 +93,8 @@ there.
 - [Dependency-graph hygiene](dependency-hygiene.md): enforce acyclic dependencies,
   `conftest.py` and layer boundaries, and bounded test blast radius with
   `pytest-telescope check` and `deps --blast-radius`.
+- [Agent skill and plugin](skills.md): give Codex, Claude Code or Antigravity the
+  `pytest-telescope` skill, with gardenia or each client's own commands.
 - [Use it in CI](#use-it-in-ci): keep saved results between CI jobs.
 - [Ordinary and Bubblewrap execution](bubblewrap.md): what a scoped test can see, and
   what makes a saved result reusable.
@@ -446,6 +448,7 @@ Metadata and suites <scoped-execution>
 Run result reference <result-schema>
 Remote result store <result-store>
 Dependency-graph hygiene <dependency-hygiene>
+Agent skill and plugin <skills>
 Benchmark <benchmark>
 ```
 

@@ -9,6 +9,7 @@ description = "Declared inputs. Isolated tests. Focused reruns."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
+authors = [{ name = "pytest-telescope contributors" }]
 requires-python = ">=3.11"
 dependencies = ["pytest>=8.3,<10", "packaging>=24,<27"]
 classifiers = [
@@ -42,6 +43,8 @@ include = [
   "/src", "/tests", "/scripts", "/docs", "/examples", "/benchmarks", "/README.md", "/CHANGELOG.md",
   "/CONTRIBUTING.md",
   "/LICENSE", "/pyproject.toml", "/.readthedocs.yaml",
+  "/plugin.json", "/.claude-plugin", "/.codex-plugin", "/.agents", "/.antigravity-plugin",
+  "/skills", "/AGENTS.snippet.md",
 ]
 
 [tool.pytest.ini_options]

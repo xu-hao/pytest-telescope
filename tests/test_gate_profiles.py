@@ -68,6 +68,7 @@ def test_gate_records_explicit_full_or_compatibility_dispatch(
         "format",
         "build",
         "metadata",
+        "plugins",
         "docs",
         "install",
         "functional",
