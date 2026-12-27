@@ -156,6 +156,23 @@ may run during startup with these commands; `python -m pytest_telescope` avoids 
 initial host pytest session. Running pytest without telescope mode keeps its usual
 behavior. `-p no:telescope` disables the plugin entirely.
 
+## Use it with coding agents
+
+The repository is also a plugin for Codex, Claude Code and Antigravity. It gives the agent
+a `pytest-telescope` skill for setting up result reuse, finding out why one edit reruns
+many tests and shaping dependencies, and it has a short standing rule to go with it. With
+[gardenia](https://github.com/xu-hao/gardenia), add this to
+`~/.config/gardenia/config.toml` and run `gardenia host setup`:
+
+```toml
+[[plugins]]
+name = "pytest-telescope"
+source = "xu-hao/pytest-telescope"
+```
+
+See [agent skill and plugin](https://pytest-telescope.readthedocs.io/en/latest/skills/)
+to add the rule to a repository, or to install with each client's own commands.
+
 ## Learn more
 
 - [Ordinary and Bubblewrap execution](https://pytest-telescope.readthedocs.io/en/latest/bubblewrap/):

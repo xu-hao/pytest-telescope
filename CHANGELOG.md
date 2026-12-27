@@ -4,6 +4,14 @@
 
 ### Added
 
+- **Agent plugin for Codex, Claude Code and Antigravity.** The repository now installs as
+  a plugin that ships a `pytest-telescope` skill for setting up result reuse, diagnosing
+  wide reruns and shaping module and test dependencies, and a short standing rule
+  (`AGENTS.snippet.md`) that gardenia can add to a repository's or a workstation's agent
+  instructions. The plugin does not install the Python package. The full check runs
+  `scripts/check-plugins.py`, which keeps the plugin manifests at the package version and
+  checks the skill and the rule. See [agent skill and plugin](docs/skills.md). (#212)
+
 - **Declarative dependency-graph hygiene ratchets and blast-radius diagnostics.**
   Added `[tool.pytest_telescope.hygiene]` configuration, `python -m pytest_telescope check`
   (with `--strict-tighten`), `python -m pytest_telescope deps --blast-radius [--top N]`,

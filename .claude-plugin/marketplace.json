@@ -1,0 +1,14 @@
+{
+  "name": "pytest-telescope",
+  "description": "Declared inputs. Isolated tests. Focused reruns.",
+  "owner": {
+    "name": "pytest-telescope contributors"
+  },
+  "plugins": [
+    {
+      "name": "pytest-telescope",
+      "source": "./",
+      "description": "Declared inputs. Isolated tests. Focused reruns."
+    }
+  ]
+}

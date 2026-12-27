@@ -60,6 +60,15 @@ def main() -> None:
                 env=env,
             )
             stages.run(
+                "plugins",
+                "-I",
+                "-B",
+                str(root / "scripts/check-plugins.py"),
+                "--dist",
+                str(output / "dist"),
+                env=env,
+            )
+            stages.run(
                 "docs",
                 "-m",
                 "sphinx",

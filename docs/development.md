@@ -25,14 +25,22 @@ scratch over both, which hides the stand-in system directories that some functio
 create below `TMPDIR`.
 
 The check command runs Ruff lint and formatting checks, builds the sdist and a wheel
-from it, validates package metadata, builds documentation with warnings as errors,
-installs the built wheel without dependencies, verifies that installed candidate,
-and runs the behavioral tests and benchmark-harness unit
-checks. It requires a virtual environment and uses its interpreter throughout. The
+from it, validates package metadata, checks the [agent plugin](skills.md), builds
+documentation with warnings as errors, installs the built wheel without dependencies,
+verifies that installed candidate, and runs the behavioral tests and benchmark-harness
+unit checks. It requires a virtual environment and uses its interpreter throughout. The
 artifact directory must not already exist; use a new directory for another run. Build
 dependencies may need network access. No package is uploaded by this command. Each stage
 has a five-minute deadline, except the behavioral suite, which has twenty minutes.
 A timeout fails the gate.
+
+The plugin check is `python scripts/check-plugins.py`, which you can also run alone. It
+checks that the plugin manifests parse and carry the package's name, version and
+description, that the skill and `AGENTS.snippet.md` are well formed, and, in the full
+check, that the sdist contains the plugin files and the wheel does not. When the `claude`
+or `agy` command is on `PATH`, that client's own `plugin validate` runs as well, with a
+temporary home directory; a machine without the command, such as a hosted runner, skips
+it. `--no-native` skips both.
 
 ## Functional test workers
 

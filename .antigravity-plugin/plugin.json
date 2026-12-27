@@ -1,0 +1,12 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "displayName": "pytest-telescope",
+  "name": "pytest-telescope",
+  "version": "0.5.0",
+  "description": "Declared inputs. Isolated tests. Focused reruns.",
+  "author": {
+    "name": "pytest-telescope contributors"
+  },
+  "repository": "https://github.com/xu-hao/pytest-telescope",
+  "license": "MIT"
+}
