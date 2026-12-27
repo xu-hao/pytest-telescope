@@ -1,6 +1,6 @@
 {
   "name": "pytest-telescope",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Declared inputs. Isolated tests. Focused reruns.",
   "author": {
     "name": "pytest-telescope contributors"
