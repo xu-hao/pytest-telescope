@@ -51,6 +51,8 @@ class InfrastructureError(RuntimeError):
 DEFAULT_OUTPUT_BYTES = 256 * 1024 * 1024
 MAX_CONFIGURED_OUTPUT_BYTES = 2 * 1024 * 1024 * 1024
 MAX_INPUT_PATHS = 100_000
+MAX_VISITS = 200_000
+MAX_CONFIGURED_VISITS = 100_000_000
 SCOPE_FIELDS = frozenset({"inputs", "bundles", "distributions", "env", "tools"})
 
 
@@ -104,6 +106,8 @@ class Manifest:
     # Each Python import origin of the pool that has a source, mapped to its file's scan.
     scans: dict = field(default_factory=dict)
     dep_graph: object = None
+    hygiene: object = None
+    max_visits: int = MAX_VISITS
     max_output_bytes: int = DEFAULT_OUTPUT_BYTES
     # Admitted entry kinds/link text and ancestor conftest presence captured during load().
     admitted_entries: dict = field(default_factory=dict)
@@ -540,9 +544,6 @@ class StaticDiscovery:
         return scans
 
 
-MAX_VISITS = 200_000
-MAX_CONFIGURED_VISITS = 100_000_000
-
 EXCLUDED = {
     ".git",
     ".hg",
@@ -820,6 +821,7 @@ def load(
     use_dep_cache=True,
 ):
     from . import dep_graph as dep_graph_mod
+    from . import hygiene as hygiene_mod
     from . import tool_context
 
     root = Path(root).resolve()
@@ -861,6 +863,7 @@ def load(
             "max_visits",
             "max_output_bytes",
             "dependency_graph",
+            "hygiene",
         },
     )
     raw_dep_graph = spec.get("dependency_graph")
@@ -920,6 +923,18 @@ def load(
     from .project_metadata import load_distributions
 
     configured_suites = parse_suites(root, spec, suite_names)
+    raw_suites_table = spec.get("suites")
+    all_suite_names = (
+        frozenset({"default"})
+        if raw_suites_table is None
+        else frozenset(mapping(raw_suites_table, "suites"))
+    )
+    hygiene_config = hygiene_mod.parse_hygiene_config(
+        root,
+        spec.get("hygiene"),
+        all_suite_names=all_suite_names,
+        excluded=excluded,
+    )
     overrides = mapping({} if structural_files is None else structural_files, "structural_files")
     if set(overrides) - {suite.name for suite in configured_suites}:
         raise DeclarationError("structural_files keys must name selected configured suites")
@@ -1346,6 +1361,8 @@ def load(
         tools,
         scans,
         dep_graph=graph,
+        hygiene=hygiene_config,
+        max_visits=max_visits,
         max_output_bytes=max_output_bytes,
         admitted_entries=admitted_entries,
         admitted_conftests=admitted_conftests,

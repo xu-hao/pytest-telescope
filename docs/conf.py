@@ -3,6 +3,7 @@
 project = "pytest-telescope"
 author = "pytest-telescope contributors"
 extensions = ["myst_parser"]
+myst_enable_extensions = ["dollarmath"]
 source_suffix = {".md": "markdown"}
 root_doc = "index"
 exclude_patterns = ["_build"]

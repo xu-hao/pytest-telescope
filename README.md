@@ -166,6 +166,9 @@ behavior. `-p no:telescope` disables the plugin entirely.
   the Python API, command line and capability codes.
 - [Declarations, inventory and reuse](https://pytest-telescope.readthedocs.io/en/latest/execution-contract/):
   the exact rules for declarations and cache reuse.
+- [Dependency-graph hygiene](https://pytest-telescope.readthedocs.io/en/latest/dependency-hygiene/):
+  enforcing acyclic dependencies, `conftest.py` and layer boundaries, and bounded test
+  blast radius with `pytest-telescope check` and `deps --blast-radius`.
 - [Remote result store](https://pytest-telescope.readthedocs.io/en/latest/result-store/):
   sharing results between machines, its trust model and failure reporting.
 - [Development guide](https://pytest-telescope.readthedocs.io/en/latest/development/) and

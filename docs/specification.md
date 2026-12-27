@@ -202,6 +202,7 @@ env = ["PARSER_FEATURE"]
 | `bundles.NAME` | Reusable `inputs`, nested `bundles`, `distributions`, `env`, `tools`, and `absent` lists. Cycles and unknown names are errors. |
 | `tools.NAME` | Exactly `format="frozen-tool-v1"` and a project-relative `manifest` JSON path. Registration alone does not scope a case. |
 | `dependency_graph` | Static Python import and fixture discovery, enabled by default. See [Dependency graph](#dependency-graph). |
+| `hygiene` | Optional declarative dependency-graph hygiene ratchets enforced by `python -m pytest_telescope check`. See [Dependency-graph hygiene](#dependency-graph-hygiene). |
 
 Containing test source and configuration are automatic inputs. With the dependency graph
 enabled (the default), application modules, package initializers, `conftest.py` files,
@@ -408,8 +409,65 @@ when invoked without explicit targets. Because `provenance` maps every reached f
 dependency chain starting at that target (accounting for most of the untargeted output),
 sharing only `inputs` would leave `deps` growing with targets times closure size while
 breaking its schema, and deduplicating target-rooted provenance chains would require a
-separate format. Use `plan` for a compact whole-project input map, or pass explicit targets to
-`deps` when inspecting why specific files or tests include their inputs.
+separate format. Use `plan` for a compact whole-project input map, pass explicit targets to
+`deps` when inspecting why specific files or tests include their inputs, or pass
+`deps --blast-radius [--top N]` to rank production Python modules by reverse reachability
+across scoped test files.
+
+### Dependency-graph hygiene
+
+Optional `[tool.pytest_telescope.hygiene]` settings enforce architectural ratchets directly
+on the static definition-level dependency graph via `python -m pytest_telescope check`.
+Invalid keys, types, negative integers, fractions outside `(0.0, 1.0]`, empty layer names
+or `sources`, unknown suite names in `conftest_max_files`, and malformed `file.py::symbol`
+references fail configuration loading with `DeclarationError` (CLI exit status 4). The
+[dependency-graph hygiene report](dependency-hygiene.md) derives the invalidation cost
+model and worked ratcheting scenarios.
+
+```toml
+[tool.pytest_telescope.hygiene]
+max_scc_files = 0
+max_scc_defs = 0
+allow_cross_package_scc = false
+forbid_scc_files = ["src/core/**"]
+max_blast_radius_files = 20
+max_blast_radius_fraction = 0.25
+
+[tool.pytest_telescope.hygiene.conftest_max_files]
+"*" = 8
+integration = 15
+
+[tool.pytest_telescope.hygiene.blast_radius_overrides]
+"src/core/types.py" = 80
+"src/core/errors.py" = 0.9
+"src/core/config.py" = { max_files = 50, max_fraction = 0.6 }
+
+[[tool.pytest_telescope.hygiene.layers]]
+name = "core"
+sources = ["src/core", "src/shared/contracts.py::Validator"]
+max_files = 6
+forbid = ["src/plugins", "src/cli/**"]
+```
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `max_scc_files` | unset | Non-negative integer ceiling on distinct files in any multi-file definition-level strongly connected component (SCC) across all `python_roots` and manual `edges` (`0` forbids all multi-file cycles). |
+| `max_scc_defs` | unset | Non-negative integer ceiling on definitions in any multi-file definition-level SCC (`0` forbids all multi-file cycles). |
+| `allow_cross_package_scc` | `true` | When `false`, fails if any multi-file SCC spans more than one configured `python_roots` directory or top-level package under a root, reporting a shortest boundary-crossing witness cycle. |
+| `forbid_scc_files` | `[]` | Project-relative file paths or globs that must never participate in a multi-file SCC; violations report SCC file/definition counts and a shortest witness cycle through the matched file. |
+| `conftest_max_files` | `{}` | Maps a configured suite name or `"*"` fallback to a non-negative integer ceiling on the static definition-level file closure of that suite's applicable `conftest.py` files, reporting top outgoing fan-out edges when exceeded. |
+| `layers` | `[]` | List of `[[tool.pytest_telescope.hygiene.layers]]` tables, each with unique non-empty `name`, non-empty `sources` (project-relative file/directory paths, globs, or `file.py::symbol` references), optional non-negative `max_files`, and optional `forbid` (paths, directory prefixes, globs, or `file.py::symbol` nodes). Violations report exact shortest definition-level witness paths (`a.py::fn -> b.py::cls -> c.py::target`) or top fan-out contributors. |
+| `max_blast_radius_files` | unset | Non-negative integer ceiling on how many scoped test files may include any non-overridden production Python module in their effective closure. |
+| `max_blast_radius_fraction` | unset | Number in `(0.0, 1.0]` bounding the fraction of scoped test files invalidated by any non-overridden production Python module. |
+| `blast_radius_overrides` | `{}` | Maps an exact file path or glob (exact path wins over globs; longest literal prefix breaks glob ties) to a non-negative `int` file ceiling, a `float` fraction ceiling in `(0.0, 1.0]`, or `{ max_files = ..., max_fraction = ... }`, replacing the global blast-radius ceiling(s) for matched production modules. |
+
+`python -m pytest_telescope check [--suite NAME]... [--no-cache] [--dep-graph-cache-dir PATH] [--strict-tighten]`
+evaluates all configured rules, records tightenable headroom whenever a measured value lies
+strictly below its configured ceiling, and exits `0` when green, `1` on a rule violation
+(or un-tightened slack under `--strict-tighten`), `3` on infrastructure failure, and `4` on
+invalid configuration or arguments. When `[tool.pytest_telescope.hygiene]` is omitted,
+`check` reports `configured: false` and `ok: true` with baseline repository summary
+metrics and exits `0`.
 
 ## Frozen tools
 
