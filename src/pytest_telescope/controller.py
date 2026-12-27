@@ -2287,7 +2287,18 @@ def main(argv=None):
     deps_parser.add_argument("--dep-graph-cache-dir", type=str)
     deps_parser.add_argument("--no-cache", action="store_true")
     deps_parser.add_argument("--suite", action="append", dest="suites")
+    deps_parser.add_argument("--blast-radius", action="store_true")
+    deps_parser.add_argument("--top", type=int)
     deps_parser.add_argument("targets", nargs="*")
+    check_parser = subparsers.add_parser(
+        "check",
+        help="enforce declarative [tool.pytest_telescope.hygiene] dependency-graph ratchets",
+    )
+    check_parser.add_argument("--cache-dir", type=Path)
+    check_parser.add_argument("--dep-graph-cache-dir", type=str)
+    check_parser.add_argument("--no-cache", action="store_true")
+    check_parser.add_argument("--suite", action="append", dest="suites")
+    check_parser.add_argument("--strict-tighten", action="store_true")
     execution = subparsers.add_parser(
         "run", help="run ordinary cases and execute or reuse each scoped case"
     )
@@ -2319,6 +2330,12 @@ def main(argv=None):
             )
             text = render_plan(result, maximum)
         elif options.command == "deps":
+            if options.top is not None and not options.blast_radius:
+                raise DeclarationError("--top requires --blast-radius")
+            if options.top is not None and options.top < 1:
+                raise DeclarationError("--top must be a positive integer")
+            if options.blast_radius and options.targets:
+                raise DeclarationError("--blast-radius does not accept positional targets")
             root_path = Path.cwd().resolve()
             state = (
                 options.cache_dir.resolve()
@@ -2337,19 +2354,61 @@ def main(argv=None):
                     "dependency_graph is not enabled in [tool.pytest_telescope.dependency_graph]"
                 )
             try:
-                selected_targets = options.targets or manifest.inventory
-                explained = [manifest.dep_graph.explain(target) for target in selected_targets]
+                if options.blast_radius:
+                    from .hygiene import compute_blast_radius
+
+                    effective_top = 20 if options.top is None else options.top
+                    blast = compute_blast_radius(manifest, top=effective_top)
+                    if not options.no_cache:
+                        manifest.dep_graph.flush_cache()
+                    result = {
+                        **blast,
+                        "cache_hits": manifest.dep_graph.cache_hits,
+                        "cache_misses": manifest.dep_graph.cache_misses,
+                        "snapshot_hit": manifest.dep_graph.snapshot_hit,
+                        "tree_digest": manifest.dep_graph.tree_digest,
+                    }
+                else:
+                    selected_targets = options.targets or manifest.inventory
+                    explained = [manifest.dep_graph.explain(target) for target in selected_targets]
+                    if not options.no_cache:
+                        manifest.dep_graph.flush_cache()
+                    result = {
+                        "mode": "deps",
+                        "python_roots": list(manifest.dep_graph.config.python_roots),
+                        "cache_hits": manifest.dep_graph.cache_hits,
+                        "cache_misses": manifest.dep_graph.cache_misses,
+                        "snapshot_hit": manifest.dep_graph.snapshot_hit,
+                        "tree_digest": manifest.dep_graph.tree_digest,
+                        "targets": explained,
+                    }
+            finally:
+                manifest.dep_graph.close_readers()
+            text = render_json(result, manifest.max_output_bytes)
+        elif options.command == "check":
+            from .hygiene import evaluate_hygiene
+
+            root_path = Path.cwd().resolve()
+            state = (
+                options.cache_dir.resolve()
+                if options.cache_dir
+                else root_path / ".pytest-telescope/cache"
+            )
+            manifest = load(
+                root_path,
+                cache_dir=state,
+                dep_graph_cache_dir=options.dep_graph_cache_dir,
+                suite_names=options.suites,
+                use_dep_cache=not options.no_cache,
+            )
+            if manifest.dep_graph is None:
+                raise DeclarationError(
+                    "dependency_graph is not enabled in [tool.pytest_telescope.dependency_graph]"
+                )
+            try:
+                result = evaluate_hygiene(manifest, strict_tighten=options.strict_tighten)
                 if not options.no_cache:
                     manifest.dep_graph.flush_cache()
-                result = {
-                    "mode": "deps",
-                    "python_roots": list(manifest.dep_graph.config.python_roots),
-                    "cache_hits": manifest.dep_graph.cache_hits,
-                    "cache_misses": manifest.dep_graph.cache_misses,
-                    "snapshot_hit": manifest.dep_graph.snapshot_hit,
-                    "tree_digest": manifest.dep_graph.tree_digest,
-                    "targets": explained,
-                }
             finally:
                 manifest.dep_graph.close_readers()
             text = render_json(result, manifest.max_output_bytes)

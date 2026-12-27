@@ -3708,6 +3708,30 @@ class DependencyGraph:
             "owner_overrides": owner_overrides,
         }
 
+    def safe_python_file(self, filename: str) -> tuple[str, ...] | None:
+        """Return the validated in-project symlink/regular file chain for ``filename``."""
+        return self._safe_symlink_chain(filename)
+
+    def static_neighbors(
+        self, node: tuple[str, str]
+    ) -> tuple[tuple[tuple[str, str], ...], tuple[str, ...]]:
+        """Return cached static ``(python_node_neighbors, raw_edge_inputs)`` for ``node``."""
+        return self._static_neighbors(node)
+
+    def resolve_module_file(
+        self, mod_name: str, *, importing_file: str | None = None
+    ) -> str | None:
+        """Resolve an import module name under ``python_roots`` to a project-relative path."""
+        return self._resolve_module_file(mod_name, importing_file=importing_file)
+
+    def package_init_files(self, mod_name: str) -> tuple[str, ...]:
+        """Return every ancestor package ``__init__.py`` path for ``mod_name``."""
+        return self._package_init_files(mod_name)
+
+    def expand_paths(self, items: list[str], label: str = "dependency_graph edge") -> list[str]:
+        """Expand project-relative file, directory, or glob patterns under discovery bounds."""
+        return self._expanded(items, label)
+
     def explain(self, target: str) -> dict:
         """Explain discovered dependencies and provenance paths for a file or file::def."""
         filename, def_name = parse_node_ref(target, "deps target", allow_file_only=True)

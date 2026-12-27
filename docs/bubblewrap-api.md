@@ -11,6 +11,7 @@ execution](bubblewrap.md). The [result reference](result-schema.md) defines ever
 
 ```python
 from pytest_telescope.controller import run, error_result
+from pytest_telescope.hygiene import blast_radius, check_hygiene
 from pytest_telescope.plan import make_plan, resolved_declaration_inputs, resolved_inputs
 
 run(root, *, force=False, no_cache=False, explain=False, cache_dir=None,
@@ -19,6 +20,10 @@ run(root, *, force=False, no_cache=False, explain=False, cache_dir=None,
     collect_only=False, result_store=None, rootfs=None, rootfs_python=None)
 make_plan(root, *, suites=None, structural_files=None, cache_dir=None,
     dep_graph_cache_dir=None)
+check_hygiene(root, *, suites=None, cache_dir=None, dep_graph_cache_dir=None,
+    no_cache=False, strict_tighten=False)
+blast_radius(root, *, top=20, suites=None, cache_dir=None, dep_graph_cache_dir=None,
+    no_cache=False)
 resolved_inputs(plan, filename)
 resolved_declaration_inputs(plan, declaration)
 error_result(error, *, fixture_guard=None)
@@ -71,6 +76,13 @@ error_result(error, *, fixture_guard=None)
   files of one row from `plan["declarations"]`, combining its `own_inputs` with any shared
   sets named in its `shared` list from `plan["declaration_shared_inputs"]`; it raises
   `KeyError` if `own_inputs` or a referenced shared set is missing.
+- `check_hygiene` evaluates `[tool.pytest_telescope.hygiene]` rules across the static
+  definition-level dependency graph and returns the structured `mode="check"` report
+  (including `violations` and `tightenable` headroom; `strict_tighten=True` marks
+  un-tightened ceilings as `status="failed"` / `ok=False`). `blast_radius` computes
+  reverse reachability across scoped test files and returns the top `top` production Python
+  modules (`mode="deps-blast-radius"`). See
+  [dependency-graph hygiene](dependency-hygiene.md).
 - `run` raises `DeclarationError` for invalid declarations and `UnsupportedCapability`
   (a `DeclarationError` subclass with a `capability` attribute) for refusals.
   After a session has started, these typed exceptions can retain immutable, versioned
@@ -85,6 +97,10 @@ error_result(error, *, fixture_guard=None)
 python -m pytest_telescope plan [--dep-graph-cache-dir PATH]
 python -m pytest_telescope deps [--cache-dir PATH] [--dep-graph-cache-dir PATH]
     [--no-cache] [--suite NAME]... [TARGET]...
+python -m pytest_telescope deps --blast-radius [--top N] [--cache-dir PATH]
+    [--dep-graph-cache-dir PATH] [--no-cache] [--suite NAME]...
+python -m pytest_telescope check [--cache-dir PATH] [--dep-graph-cache-dir PATH]
+    [--no-cache] [--suite NAME]... [--strict-tighten]
 python -m pytest_telescope run [--workers N] [--execution-mode case|batch] [--suite NAME]...
     [--fixture-guard available-v1] [--force] [--no-cache] [--explain] [--collect-only]
     [--cache-dir PATH] [--dep-graph-cache-dir PATH] [--result-store URL] [--rootfs PATH]
@@ -93,7 +109,7 @@ pytest --telescope [PYTEST-ARGS]
 pytest --telescope-plan
 ```
 
-Exit statuses: 0 passed, 1 test failure, 3 infrastructure failure,
+Exit statuses: 0 passed, 1 test or hygiene check failure, 3 infrastructure failure,
 4 declaration error or unsupported capability,
 5 no selected cases.
 

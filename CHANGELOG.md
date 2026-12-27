@@ -4,6 +4,21 @@
 
 ### Added
 
+- **Declarative dependency-graph hygiene ratchets and blast-radius diagnostics.**
+  Added `[tool.pytest_telescope.hygiene]` configuration, `python -m pytest_telescope check`
+  (with `--strict-tighten`), `python -m pytest_telescope deps --blast-radius [--top N]`,
+  and Python API helpers `pytest_telescope.hygiene.check_hygiene` and `blast_radius`,
+  evaluated directly on `DependencyGraph`. Rules cover whole-repository multi-file
+  definition-level Tarjan SCC ceilings (`max_scc_files`, `max_scc_defs`), cross-package
+  cycle prohibition (`allow_cross_package_scc = false`) and hub-acyclic exclusions
+  (`forbid_scc_files`) with shortest boundary-crossing witness cycles, per-suite
+  `conftest_max_files` closure ceilings with outgoing fan-out attribution, declarative
+  `[[tool.pytest_telescope.hygiene.layers]]` (`max_files` and `forbid` with exact shortest
+  BFS definition-level witness paths), reverse-reachability blast-radius ceilings
+  (`max_blast_radius_files`, `max_blast_radius_fraction`, `blast_radius_overrides`), and
+  tightenable headroom reporting. Added the first-principles technical report in
+  [docs/dependency-hygiene.md](docs/dependency-hygiene.md). (#211)
+
 - **`run` reports live group progress.** `python -m pytest_telescope run` and
   `pytest --telescope` write a line such as `pytest-telescope: [34/87 39%] group executed`
   to standard error as each group finishes, whether its result was reused or its session

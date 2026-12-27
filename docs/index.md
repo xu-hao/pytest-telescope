@@ -90,6 +90,9 @@ there.
 - [Dependency graph](specification.md#dependency-graph): how Python imports and
   `conftest.py` fixtures are discovered, and the `[tool.pytest_telescope.dependency_graph]`
   settings.
+- [Dependency-graph hygiene](dependency-hygiene.md): enforce acyclic dependencies,
+  `conftest.py` and layer boundaries, and bounded test blast radius with
+  `pytest-telescope check` and `deps --blast-radius`.
 - [Use it in CI](#use-it-in-ci): keep saved results between CI jobs.
 - [Ordinary and Bubblewrap execution](bubblewrap.md): what a scoped test can see, and
   what makes a saved result reusable.
@@ -442,6 +445,7 @@ Optional batches <batching>
 Metadata and suites <scoped-execution>
 Run result reference <result-schema>
 Remote result store <result-store>
+Dependency-graph hygiene <dependency-hygiene>
 Benchmark <benchmark>
 ```
 
